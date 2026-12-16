@@ -90,6 +90,9 @@ input:focus,select:focus{border-color:var(--ink);outline:0}
 .code{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1.5px dashed var(--line);border-radius:10px;font-variant-numeric:tabular-nums;font-size:15px}
 .code span{margin-right:auto}
 .lnk{border:0;background:none;padding:4px 0;font-weight:650;text-decoration:underline;text-underline-offset:3px}
+.lr{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.lr .lnk{padding:0}
+input.cds{font-variant-numeric:tabular-nums;font-size:15px;letter-spacing:.01em}
 .chk{display:flex;align-items:center;gap:10px;font-weight:500;font-size:15px}
 dialog{border:0;padding:0;background:var(--paper);color:var(--ink);border-radius:20px;width:min(480px,100vw - 20px);max-height:92vh}
 dialog::backdrop{background:rgba(10,16,14,.55)}
@@ -197,7 +200,7 @@ $('#nav').onclick=e=>{const b=e.target.closest('button');if(b)go(b.dataset.v)};
 function devRow(d,full){
 return `<div class="row ${d.on?'on':''}" data-id="${d.id}">
 ${full?`<button class="ic star ${d.fav?'is':''}" data-a="fav" aria-label="Visa på Hem" aria-pressed="${!!d.fav}">★</button>`:'<span class="lamp"></span>'}
-${full?`<button class="nm" data-a="edit" aria-label="Ändra ${esc(d.name)}"><b>${esc(d.name)}</b><small>${d.type?'Dimmer':'Brytare'}, kanal ${d.unit+1}${PEN}</small></button>`:`<div class="nm"><b>${esc(d.name)}</b><small>${d.on?(d.type?'På, '+pct(d.level)+' %':'På'):'Av'}</small></div>`}
+${full?`<button class="nm" data-a="edit" aria-label="Ändra ${esc(d.name)}"><b>${esc(d.name)}</b><small>${d.proto?'Biltema':(d.type?'Dimmer':'Brytare')+', kanal '+(d.unit+1)}${PEN}</small></button>`:`<div class="nm"><b>${esc(d.name)}</b><small>${d.on?(d.type?'På, '+pct(d.level)+' %':'På'):'Av'}</small></div>`}
 <div class="rk"><button data-a="on" class="a ${d.on?'sel':''}">På</button><button data-a="off" class="${d.on?'':'sel'}">Av</button></div>
 ${d.type&&!full?`<input type="range" min="0" max="15" value="${d.level}" data-a="dim" aria-label="Ljusstyrka ${esc(d.name)}">`:''}
 </div>`;
@@ -263,7 +266,7 @@ const pw=`<div class="box"><label for="po">Nuvarande lösenord</label><input id=
 const th=document.documentElement.dataset.theme||'',look=`<h2>Utseende</h2><div class="box"><label for="sth" style="margin-top:0">Färgläge i den här webbläsaren</label><select id="sth" data-a="theme">${opts([['','Följ enhetens inställning'],['light','Ljust'],['dark','Mörkt']],th)}</select></div>`;
 if(!S.admin)return `<h1>Konto</h1><p>Inloggad som ${esc(S.user)}. Du kan tända och släcka de enheter som administratören har gett dig.</p>${look}<h2>Byt lösenord</h2>${pw}<div class="bar"><button class="btn q" data-a="logout">Logga ut</button></div>`;
 return `<h1>Inställningar</h1>
-<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}</dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd></dl></div>
+<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd></dl></div>
 ${look}
 <h2>Användare</h2>
 <p class="hint">Användare kan tända, släcka och dimra enheter, men inte ändra något. Du är inloggad som ${esc(S.user)}.</p>
@@ -311,38 +314,185 @@ dlg.showModal();
 }
 const val=id=>$('#'+id,df).value;
 const opts=(a,sel)=>a.map(o=>`<option value="${o[0]}" ${o[0]==sel?'selected':''}>${esc(o[1])}</option>`).join('');
-const codeBox=(c,u)=>`<label>Radiokod</label><div class="code"><span id="ctx">${c?'ID '+c+', kanal '+(u+1):'Ingen kod vald'}</span><input type="hidden" id="fcode" value="${c}"><input type="hidden" id="funit" value="${u}">`;
-async function learn(){
+// p = 1 för en Biltema-sändare: c är fjärr-ID och u knappens halvbyte
+const codeTxt=(p,c,u)=>p?'Biltema, fjärr-ID '+hx(c,4)+', knapp '+GTU[u][0]:'ID '+c+', kanal '+(u+1);
+const codeBox=(c,u,p=0,has=!!c)=>`<label>Radiokod</label><div class="code"><span id="ctx">${has?codeTxt(p,c,u):'Ingen kod vald'}</span><input type="hidden" id="fcode" value="${c}"><input type="hidden" id="funit" value="${u}"><input type="hidden" id="fsys" value="${p}"><input type="hidden" id="fhas" value="${has?1:0}">`;
+// Lyssnar efter en fjärrkontroll. bilt = ta även emot Biltema (sändare i automationer).
+async function learn(bilt){
 const t=$('#ctx',df);t.textContent='Lyssnar. Tryck på knappen på fjärrkontrollen eller utlös sensorn.';
-const s0=(await api('/api/rx')).seq;
+const set=(p,c,u)=>{$('#fcode',df).value=c;$('#funit',df).value=u;$('#fsys',df).value=p;$('#fhas',df).value=1;
+const o=bilt===true&&S.inp.find(x=>(x.proto||0)==p&&x.code==c&&x.unit==u&&x.id!=curInp);
+t.textContent=codeTxt(p,c,u)+(o?'. Finns redan som sändaren '+o.name+'.':'')};
+let r=await api('/api/rx');const s0=r.seq;let b0=r.bseq;
 for(let i=0;i<50&&dlg.open;i++){
 await new Promise(r=>setTimeout(r,600));
-const r=await api('/api/rx');
-if(r.seq!=s0){$('#fcode',df).value=r.code;$('#funit',df).value=r.unit;t.textContent='ID '+r.code+', kanal '+(r.unit+1);return}
+r=await api('/api/rx');
+if(r.seq!=s0)return set(0,r.code,r.unit);
+if(bilt===true&&r.bseq!=b0){
+b0=r.bseq;const d=biltDec(r.b[r.b.length-1]),g=GTU[d.unit];
+if(g&&(g[1].includes(d.n4)||g[2].includes(d.n4)))return set(1,d.sys,d.unit);
+}
 }
 if(dlg.open)t.textContent='Hörde ingenting. Försök igen närmare gatewayen.';
 }
+const cds=x=>x.value.trim().split(/[\s,;]+/).filter(Boolean).map(v=>v.toUpperCase());
+// Biltema 35-0136 använder protokollet GT-9000 version 1 (känt från FHEM-modulen SD_GT). Koden består av
+// sex halvbytes: fjärr-ID, tre kedjade halvbytes, läge och knapp. Varje halvbyte i kedjan är nästa
+// halvbyte XOR en tabell på den själv, så en hel kod går att räkna fram från fjärr-ID, knapp och läge.
+// Tabellerna står i rc-switch-form; koderna i fälten är rtl_433-form, alltså inverterade.
+const GTH=[0,9,15,4,10,13,5,11,3,2,1,7,14,6,12,8],GTI=[];GTH.forEach((v,i)=>{GTI[v]=i});
+const GTU={12:['A',[10,6,1,5],[7,2,8,11]],5:['B',[15,14,0,3],[13,4,12,9]],14:['C',[7,2,8,11],[10,6,1,5]],7:['D',[13,4,12,9],[15,14,0,3]],2:['Alla',[7,2,8,11],[10,6,1,5]]};
+const hx=(v,n)=>v.toString(16).toUpperCase().padStart(n,'0');
+function biltEnc(sys,unit,n4){
+const n3=GTI[n4^sys&15],n2=GTI[n3^sys>>4&15],n1=GTI[n2^sys>>8&15];
+return ~(sys>>12<<20|n1<<16|n2<<12|n3<<8|n4<<4|unit)&0xFFFFFF;
+}
+function biltDec(code){
+const v=~code&0xFFFFFF,n=i=>v>>20-4*i&15;
+return {sys:n(0)<<12|(n(2)^GTH[n(1)])<<8|(n(3)^GTH[n(2)])<<4|n(4)^GTH[n(3)],unit:n(5),n4:n(4)};
+}
+const biltSet=(sys,unit)=>({con:GTU[unit][1].map(x=>hx(biltEnc(sys,unit,x),6)).join(' '),coff:GTU[unit][2].map(x=>hx(biltEnc(sys,unit,x),6)).join(' ')});
+// "Fjärr-ID 3C12, knapp A" om alla koder hör till samma fjärr och knapp, annars tom text
+function biltInfo(con,coff){
+const a=con.map(h=>[biltDec(parseInt(h,16)),1]).concat(coff.map(h=>[biltDec(parseInt(h,16)),2]));
+if(!a.length||a.some(([d,k])=>d.sys!=a[0][0].sys||d.unit!=a[0][0].unit||!GTU[d.unit]||!GTU[d.unit][k].includes(d.n4)))return '';
+return `Fjärr-ID ${hx(a[0][0].sys,4)}, knapp ${GTU[a[0][0].unit][0]}.`;
+}
+let recStop=null,bgen=false;
+// Biltema: samla koderna som fjärrkontrollen växlar mellan. which = 'con' (På) eller 'coff' (Av).
+async function record(which){
+if(recStop)return recStop();
+const f=$('#f'+which,df),o=$('#f'+(which=='con'?'coff':'con'),df),st=$('#rst',df),btn=$('#b'+which,df);
+const lbl=which=='con'?'På':'Av',oth=which=='con'?'Av':'På',say=t=>{st.textContent=t};
+if(bgen){f.value='';o.value='';bgen=false}
+let run=true,got=cds(f);recStop=()=>{run=false};
+if(got.length>=4){got=[];f.value=''}
+btn.textContent='Stoppa';
+say(`Lyssnar. Tryck ${lbl} på fjärrkontrollen fyra gånger med ett par sekunder emellan.`);
+let seen=((await api('/api/rx'))||{}).bseq||0;const t0=Date.now();
+while(run&&dlg.open&&f.isConnected&&got.length<4&&Date.now()-t0<40000){
+await new Promise(r=>setTimeout(r,350));
+const r=await api('/api/rx');if(!r||!r.b)continue;
+const k=Math.min(r.bseq-seen,r.b.length);seen=r.bseq;
+for(const c of k>0?r.b.slice(-k):[]){
+const h=c.toString(16).toUpperCase().padStart(6,'0');
+if(cds(o).includes(h)){say(`${h} är redan sparad som ${oth}. Kontrollera att du trycker ${lbl}.`);continue}
+if(got.includes(h)||got.length>=4)continue;
+got.push(h);f.value=got.join(' ');say(`${got.length} av 4 koder för ${lbl}.${got.length<4?' Tryck igen.':''}`);
+}
+}
+recStop=null;
+if(!dlg.open||!btn.isConnected)return;
+btn.textContent='Spela in';
+if(got.length>=4)say(`Alla fyra koderna för ${lbl} är inspelade. ${cds(o).length?biltInfo(cds($('#fcon',df)),cds($('#fcoff',df))):''}`);
+else if(!got.length)say(run?'Hörde ingenting. Håll fjärrkontrollen någon meter från gatewayen och försök igen.':'');
+else say(`${got.length} av 4 koder för ${lbl}. Det räcker för att styra, men spela in igen för att få med alla.`);
+}
 function devDlg(d){
-const n=!d;d=d||{id:-1,name:'',type:0,code:1+Math.floor(Math.random()*67108862),unit:0,fav:1};
+const n=!d;d=d||{id:-1,name:'',type:0,proto:0,code:1+Math.floor(Math.random()*67108862),unit:0,fav:1};
+if(recStop)recStop();
 openDlg(n?'Ny enhet':'Ändra enhet',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(d.name)}" placeholder="Till exempel Fönsterlampa">
+<label for="fproto">System</label><select id="fproto">${opts([[0,'Nexa och kompatibla'],[1,'Biltema 35-0136']],d.proto||0)}</select>
+<div id="pnexa">
 <label for="ftype">Typ</label><select id="ftype">${opts([[0,'Brytare, av och på'],[1,'Dimmer']],d.type)}</select>
-${codeBox(d.code,d.unit)}<button type="button" class="lnk" id="bnew">Ny kod</button><button type="button" class="lnk" id="blearn">Kopiera från fjärrkontroll</button></div>
-<p class="hint" style="margin:8px 0 0">${n?'En ny kod är unik för den här enheten. När du sparar får du hjälp att para mottagaren med koden. Kopierar du koden från en fjärrkontroll som redan är parad behövs ingen ny parning.':'<button type="button" class="lnk" id="bpair">Para mottagaren igen</button>'}</p>
+${codeBox(d.code||1+Math.floor(Math.random()*67108862),d.unit)}<button type="button" class="lnk" id="bnew">Ny kod</button><button type="button" class="lnk" id="blearn">Kopiera från fjärrkontroll</button></div>
+${n?'<p class="hint" style="margin:8px 0 0">En ny kod är unik för den här enheten. När du sparar får du hjälp att para mottagaren med koden. Kopierar du koden från en fjärrkontroll som redan är parad behövs ingen ny parning.</p>':''}
+</div>
+<div id="pbilt">
+<p class="hint" style="margin:14px 0 0">Med en ny kod blir gatewayen en egen fjärrkontroll för enheten, och mottagaren paras med den. Vill du i stället följa en knapp på en riktig fjärrkontroll spelar du in dess På och Av.</p>
+<button type="button" class="lnk" id="bgen" style="margin-top:6px">Ny kod</button>
+<div class="lr"><label for="fcon">Koder för På</label><button type="button" class="lnk" id="bcon">Spela in</button></div>
+<input id="fcon" class="cds" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(d.con||'')}" placeholder="Till exempel C0B4A3 C96C93">
+<div class="lr"><label for="fcoff">Koder för Av</label><button type="button" class="lnk" id="bcoff">Spela in</button></div>
+<input id="fcoff" class="cds" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(d.coff||'')}" placeholder="Till exempel C44983 C25FD3">
+<p class="hint" id="rst" style="margin:8px 0 0;min-height:1.4em" aria-live="polite"></p>
+</div>
+${n?'':'<p class="hint" style="margin:8px 0 0"><button type="button" class="lnk" id="bpair">Para mottagaren igen</button></p>'}
 <label class="chk" style="margin-top:16px"><input type="checkbox" id="ffav" ${d.fav?'checked':''}> Visa på Hem</label>`,
-()=>api('/api/dev/save',{id:d.id,name:val('fname'),type:val('ftype'),code:val('fcode'),unit:val('funit'),fav:$('#ffav',df).checked?1:0}),
+()=>{if(recStop)recStop();return api('/api/dev/save',{id:d.id,name:val('fname'),proto:val('fproto'),type:val('ftype'),code:val('fcode'),unit:val('funit'),con:val('fcon'),coff:val('fcoff'),fav:$('#ffav',df).checked?1:0})},
 n?null:()=>api('/api/dev/del',{id:d.id}),
 n?r=>{const x=dev(r.id);if(x)pairDlg(x)}:null);
+const fc=$('#fcon',df),fo=$('#fcoff',df),st=$('#rst',df);
+const gen=()=>{
+if(recStop)recStop();
+const used=S.dev.filter(x=>x.con).map(x=>biltDec(parseInt(x.con,16)).sys);let y;
+do y=1+Math.floor(Math.random()*65535);while(used.includes(y));
+const c=biltSet(y,12);fc.value=c.con;fo.value=c.coff;bgen=true;
+st.textContent=`Ny kod: fjärr-ID ${hx(y,4)}, knapp A. Spara och para sedan mottagaren.`;
+};
+const sys=()=>{const b=val('fproto')=='1';$('#pnexa',df).hidden=b;$('#pbilt',df).hidden=!b;if(recStop)recStop();if(b&&!fc.value.trim()&&!fo.value.trim())gen()};
+bgen=false;fc.oninput=fo.oninput=()=>{bgen=false;st.textContent=biltInfo(cds(fc),cds(fo))};
+$('#bgen',df).onclick=gen;
+$('#fproto',df).onchange=sys;sys();
+if(d.proto&&d.con)st.textContent=biltInfo(cds(fc),cds(fo));
 if(!n)$('#bpair',df).onclick=()=>{dlg.close();pairDlg(d)};
 $('#bnew',df).onclick=()=>{const c=1+Math.floor(Math.random()*67108862);$('#fcode',df).value=c;$('#funit',df).value=0;$('#ctx',df).textContent='ID '+c+', kanal 1'};
-$('#blearn',df).onclick=learn;
+$('#blearn',df).onclick=()=>learn();
+$('#bcon',df).onclick=()=>record('con');$('#bcoff',df).onclick=()=>record('coff');
+}
+// Felsökning av mottagningen: visar vad radion gör medan man trycker på en fjärrkontroll
+function radioDlg(){
+df.innerHTML=`<h3>Testa mottagning</h3>
+<p class="hint" style="margin:8px 0 14px">Håll en fjärrkontroll en till tre meter från gatewayen och tryck på en knapp några gånger.</p>
+<dl class="kv" id="rkv"></dl>
+<p id="rtx" style="margin:16px 0 0;font-weight:600" aria-live="polite">Läser radion…</p>
+<p class="hint" id="rcs" style="margin:14px 0 6px" aria-live="polite"></p>
+<textarea id="rcap" class="cds" readonly hidden rows="5" style="width:100%;padding:10px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--paper);font-size:13px;resize:vertical" aria-label="Råsignal"></textarea>
+<div class="dfoot"><button type="button" class="lnk sp" data-x="cap">Spela in råsignal</button><button type="button" class="btn q" data-x="copy" id="rcopy" hidden>Kopiera</button><button type="button" class="btn" data-x="no">Stäng</button></div>`;
+let capBusy=false;
+df.onclick=async e=>{
+const x=e.target.dataset.x;if(!x)return;
+if(x=='no')return dlg.close();
+const ta=$('#rcap',df),cs=$('#rcs',df);
+if(x=='copy'){ta.select();try{document.execCommand('copy');cs.textContent='Kopierat. Klistra in texten i ett meddelande.'}catch(_){cs.textContent='Markera texten och kopiera den för hand.'}return}
+if(capBusy)return;capBusy=true;ta.hidden=true;$('#rcopy',df).hidden=true;
+const r0=await api('/api/cap',{x:1});
+if(!r0||r0.ok===false){cs.textContent=(r0&&r0.err)||'Det gick inte att starta.';capBusy=false;return}
+cs.textContent='Väntar på signal. Tryck och håll in en knapp på fjärrkontrollen.';
+while(dlg.open&&ta.isConnected){
+await new Promise(r=>setTimeout(r,400));
+const r=await api('/api/cap');if(!r)continue;
+if(r.state==2)cs.textContent='Spelar in…';
+if(r.state==4){cs.textContent=`Ingen signal kom inom 20 sekunder. Grundnivå ${r.base} dBm, högst ${r.max} dBm.`;break}
+if(r.state==3){
+ta.value=`433 Gateway v${S.fw} råsignal. Grundnivå ${r.base} dBm, högst ${r.max} dBm, första perioden ${r.high?'hög':'låg'}.\n${r.d.join(' ')}`;
+ta.hidden=false;$('#rcopy',df).hidden=false;cs.textContent='Klar. Kopiera texten och skicka den, och skriv vilken fjärrkontroll och knapp det var.';break}
+}
+capBusy=false;
+};
+dlg.showModal();
+const kv=$('#rkv',df),tx=$('#rtx',df);let b=null,mx=-200,quiet=0;
+(async()=>{while(dlg.open&&kv.isConnected){
+const r=await api('/api/radio');
+if(r&&r.state!=null&&kv.isConnected){
+b=b||r;mx=Math.max(mx,r.rssi);quiet=r.eps?0:quiet+1;
+const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs;
+kv.innerHTML=`<dt>Radiokrets</dt><dd>${r.ok?'Svarar, version '+r.ver:'Svarar inte'}</dd>
+<dt>Läge</dt><dd>${r.state==13?'Tar emot':'Tar inte emot (läge '+r.state+')'}</dd>
+<dt>Signalstyrka</dt><dd>${r.rssi} dBm, högst ${mx} dBm</dd>
+<dt>Flanker på GDO2</dt><dd>${r.eps} per sekund</dd>
+<dt>Nexa</dt><dd>${nf} paket, ${ns} startpulser</dd>
+<dt>Biltema</dt><dd>${bf} paket, ${bs} synkpulser</dd>
+<dt>Sändare</dt><dd>${r.rmt?'Hårdvarutimer':'Programstyrd (reserv)'}, ${r.txSeq} sändningar</dd>`;
+tx.textContent=!r.ok?'Radiomodulen svarar inte. Kontrollera SCK, MISO, MOSI, CSN och matningen.'
+:r.state!=13?'Radion står inte i mottagningsläge.'
+:nf+bf>0?'Paket tas emot. Mottagningen fungerar.'
+:quiet>=3?'Inga flanker kommer in. Kontrollera ledningen från GDO2 på radiomodulen till D4.'
+:'Radion lyssnar men har inte känt igen något paket än. Tryck på en knapp på fjärrkontrollen.';
+}
+await new Promise(r=>setTimeout(r,500));
+}})();
 }
 function pairDlg(d){
 df.innerHTML=`<h3>Para ${esc(d.name)}</h3>
 <ol style="margin:12px 0 0;padding-left:22px;display:grid;gap:10px">
-<li>Sätt mottagaren i inlärningsläge. På de flesta Nexa-mottagare håller du in knappen tills lampan blinkar. Mottagare utan knapp är i inlärningsläge några sekunder efter att de fått ström.</li>
+${d.proto?`<li>Håll in knappen på mottagaren tills lampan börjar blinka.</li>
+<li>Tryck Para. Gatewayen sänder en av de inspelade På-koderna i ett par sekunder.</li>
+<li>När mottagaren har slutat blinka, prova På och Av.</li></ol>
+<p class="hint" style="margin:14px 0 0">Är mottagaren redan parad med knappen du spelade in behövs ingen parning. Tryck Klar.</p>`:`<li>Sätt mottagaren i inlärningsläge. På de flesta Nexa-mottagare håller du in knappen tills lampan blinkar. Mottagare utan knapp är i inlärningsläge några sekunder efter att de fått ström.</li>
 <li>Tryck Para. Gatewayen sänder enhetens kod i ett par sekunder.</li>
-<li>Mottagaren bekräftar genom att slå till och från. Prova sedan På och Av.</li></ol>
+<li>Mottagaren bekräftar genom att slå till och från. Prova sedan På och Av.</li></ol>`}
 <p class="hint" id="pst" style="margin:14px 0 0" aria-live="polite"></p>
 <div class="dfoot"><button type="button" class="lnk sp" data-x="un">Ta bort parning</button><button type="button" class="btn q" data-x="no">Klar</button><button type="button" class="btn" data-x="pair" autofocus>Para</button></div>`;
 df.onclick=async e=>{
@@ -354,15 +504,17 @@ setTimeout(()=>{if(dlg.open)$('#pst',df).textContent=x=='pair'?'Koden är sänd.
 };
 dlg.showModal();
 }
+let curInp=-1;
 function inpDlg(d){
-const n=!d;d=d||{id:-1,name:'',code:0,unit:0};
+const n=!d;curInp=d?d.id:-1;d=d||{id:-1,name:'',code:0,unit:0,proto:0};
 openDlg(n?'Ny sändare':'Ändra sändare',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(d.name)}" placeholder="Till exempel Rörelsevakt hall">
-${codeBox(d.code,d.unit)}<button type="button" class="lnk" id="blearn">Lyssna</button></div>`,
-()=>+val('fcode')?api('/api/inp/save',{id:d.id,name:val('fname'),code:val('fcode'),unit:val('funit')}):{ok:false,err:'Tryck på Lyssna och använd sändaren först.'},
+${codeBox(d.code,d.unit,d.proto,!n)}<button type="button" class="lnk" id="blearn">Lyssna</button></div>
+<p class="hint" style="margin:8px 0 0">En sändare är en knapp med både På och Av. Lägg upp den en gång och välj Slår på eller Slår av i regeln. Fungerar med Nexa och med Biltemas fjärrkontroll 35-0136.</p>`,
+()=>+val('fhas')?api('/api/inp/save',{id:d.id,name:val('fname'),proto:val('fsys'),code:val('fcode'),unit:val('funit')}):{ok:false,err:'Tryck på Lyssna och använd sändaren först.'},
 n?null:()=>api('/api/inp/del',{id:d.id}));
-$('#blearn',df).onclick=learn;
-if(n)learn();
+$('#blearn',df).onclick=()=>learn(true);
+if(n)learn(true);
 }
 const devOpts=sel=>opts(S.dev.map(d=>[d.id,d.name]),sel);
 const lvlField=(l,show)=>`<div id="lvlw" ${show?'':'hidden'}><label for="flvl">Ljusstyrka</label><input id="flvl" type="range" min="0" max="15" value="${l}" style="width:100%;accent-color:var(--lamp)"></div>`;
@@ -438,6 +590,7 @@ if(a=='savepw'){const r=await api('/api/password',{old:$('#po').value,new:$('#pn
 if(a=='logout'){await api('/api/logout',{x:1});return showLogin()}
 if(a=='reboot'){if(confirm('Starta om 433 Gateway?')){await api('/api/reboot',{x:1});toast('Startar om. Sidan laddas om strax.');setTimeout(()=>location.reload(),9000)}return}
 if(a=='savewifi'){const ss=$('#wss').value.trim();if(!ss)return toast('Ange nätverkets namn.');if(confirm('Gatewayen startar om och ansluter till '+ss+'. Fortsätta?')){const r=await api('/api/wifi',{ssid:ss,pass:$('#wpw').value});toast(r.ok?'Sparat. Gatewayen startar om.':r.err)}return}
+if(a=='radiotest')return radioDlg();
 if(a=='newuser')return userDlg();
 if(a=='useredit')return userDlg(S.users.find(u=>u.id==id));
 if(a=='factory'){const pw=prompt('Allt raderas: enheter, scheman, regler, användare, WiFi och lösenord. Skriv ditt lösenord för att bekräfta.');if(pw){const r=await api('/api/factory',{pw});toast(r.ok?'Återställd. Anslut till WiFi-nätet 433-Gateway.':r.err)}return}
