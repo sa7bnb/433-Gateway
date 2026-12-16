@@ -1,0 +1,1001 @@
+/*
+  433 Gateway
+  Versionen sätts på ett ställe, FW_VERSION längre ner. Höj den vid varje ändring
+  och lägg till en rad i historiken, så syns rätt version i gränssnittet och vid
+  uppdatering via WiFi.
+
+  Versionshistorik
+    v0.1  2026-12-16  Första versionen: Nexa självlärande sändning och mottagning,
+                      AP-setup, användare med enhetsbehörighet, scheman med soltider,
+                      automationer, uppdatering via WiFi, fabriksåterställning med BOOT.
+
+  433 MHz-gateway för Nexa självlärande (och kompatibla: Proove, Anslut, Telldus,
+  Luxorparts, KlikAanKlikUit, Intertechno, HomeEasy).
+
+  Kort:      Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 (Arduino-ESP32 core 3.x)
+  Radio:     CC1101-modul, 433,92 MHz, asynkron OOK
+  Bibliotek: inga utöver ESP32-kärnan
+
+  Koppling (samma på C3 och C5):
+    CC1101 SCK   -> D8        CC1101 CSN  -> D5 (10k pull-up till 3V3)
+    CC1101 MISO  -> D9        CC1101 GDO0 -> D1 (data in vid sändning)
+    CC1101 MOSI  -> D10       CC1101 GDO2 -> D4 (data ut vid mottagning)
+    TX-LED röd   -> D6        RX-LED grön -> D7   (GPIO -> 1k -> LED -> GND)
+
+  BOOT-knappen: håll in 20 s för fabriksåterställning.
+    På XIAO ESP32-C3 sitter BOOT på GPIO9, samma ledning som D9/MISO. Det fungerar
+    eftersom CC1101 släpper MISO när CSN är hög; knappen läses bara mellan SPI-anrop.
+    På XIAO ESP32-C5 antas BOOT sitta på GPIO28 (kontrollera mot kortets schema).
+
+  Arduino IDE:
+    Tools > USB CDC On Boot: Enabled (D6/D7 används till lysdioder, inte till UART).
+    Tools > Partition Scheme måste ha två app-partitioner (standardvalet
+    "Default 4MB with spiffs" fungerar) för att uppdatering via WiFi ska gå.
+*/
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <SPI.h>
+#include <Update.h>
+#include <time.h>
+#include <math.h>
+#include "driver/gpio.h"
+#include "mbedtls/sha256.h"
+#include "esp_random.h"
+#include "web_ui.h"
+
+#define FW_VERSION "0.1"
+#define FW_BUILD   __DATE__ " " __TIME__
+// Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
+// för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
+static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
+#define FW_TAG_LEN 9
+#define HOSTNAME   "433-Gateway"
+#define MDNS_NAME  "433-gateway"
+#define AP_SSID    "433-Gateway"
+
+// ---------- Pinnar ----------
+#define PIN_GDO0   D1
+#define PIN_GDO2   D4
+#define PIN_CSN    D5
+#define PIN_LED_TX D6
+#define PIN_LED_RX D7
+#define PIN_SCK    D8
+#define PIN_MISO   D9
+#define PIN_MOSI   D10
+#if CONFIG_IDF_TARGET_ESP32C3
+  #define PIN_BOOT 9
+#elif CONFIG_IDF_TARGET_ESP32C5
+  #define PIN_BOOT 28
+#else
+  #define PIN_BOOT -1
+#endif
+
+// ---------- Nexa-protokollet ----------
+#define NEXA_T        260      // grundperiod i mikrosekunder
+#define NEXA_REPEATS  6        // antal paket per sändning
+#define PAIR_BURSTS   4        // antal sändningar vid parning
+
+// ---------- Gränser ----------
+#define MAX_DEV   32
+#define MAX_SCH   32
+#define MAX_INP   16
+#define MAX_RULE  24
+#define MAX_USER  6
+#define MAX_SESS  10
+#define CFG_MAGIC 0x4E475731UL   // "NGW1"
+
+struct Device  { uint8_t used, type, unit, fav, on, level, rsv[2]; uint32_t code; char name[32]; };
+struct Sched   { uint8_t used, dev, en, days, mode, h, m, act, lvl, rsv; int16_t off; };
+struct Input   { uint8_t used, unit, rsv[2]; uint32_t code; char name[32]; };
+struct Rule    { uint8_t used, en, inp, ev, cond, dev, act, lvl; uint16_t revert; uint8_t rsv[2]; };
+struct User    { uint8_t used, admin, all, rsv; char name[24]; uint8_t salt[16]; uint8_t hash[32]; uint32_t devs; };   // devs: bitmask över tillåtna enheter
+struct Session { uint8_t used, user, rsv[2]; uint8_t token[16]; };
+struct Config  { uint32_t magic; char ssid[33]; char pass[65]; char tz[48]; float lat, lon; };
+struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts; };   // kind: 0 av, 1 på, 2 dimra
+
+static Device  dev[MAX_DEV];
+static Sched   sch[MAX_SCH];
+static Input   inp[MAX_INP];
+static Rule    rule[MAX_RULE];
+static User    users[MAX_USER];
+static Session sess[MAX_SESS];
+static Config  cfg;
+
+static WebServer   server(80);
+static DNSServer   dns;
+static Preferences prefs;
+
+static bool     apMode = false, radioOk = false, rmtOk = false;
+static uint32_t apSince = 0, rebootAt = 0, bootDownSince = 0;
+static uint32_t txLedUntil = 0, rxLedUntil = 0;
+static uint32_t txSeq = 0, rxSeq = 0;
+static uint32_t rxLastCode = 0; static uint8_t rxLastUnit = 0, rxLastOn = 0;
+static uint32_t inpLast[MAX_INP];          // millis när sändaren senast hördes, 0 = aldrig
+static uint32_t revertAt[MAX_RULE];        // millis när regeln ska återställa, 0 = ingen
+static bool     devDirty = false; static uint32_t devDirtyAt = 0;
+static uint8_t  nextSess = 0, loginFails = 0; static uint32_t loginLockUntil = 0;
+static int      sunRise = -1, sunSet = -1, sunDay = -1, sunKind = 0;   // minuter lokal tid
+static bool     otaAuth = false, otaStarted = false, otaTagOk = false, otaVerDone = false;
+static uint8_t  otaMatch = 0, otaVerLen = 0;
+static char     otaVer[16], prevFw[16];
+
+#define TXQ 16
+static TxCmd   txq[TXQ]; static uint8_t txHead = 0, txTail = 0;
+
+// Delas med avbrottsrutinen
+static volatile bool     txBusy = false;
+static volatile bool     rxReady = false;
+static volatile uint32_t rxRaw = 0;
+
+// =====================================================================
+//  Lagring
+// =====================================================================
+static void loadBlob(const char *k, void *p, size_t n) {
+  if (prefs.getBytesLength(k) == n) prefs.getBytes(k, p, n); else memset(p, 0, n);
+}
+static void saveDev()  { prefs.putBytes("dev",  dev,   sizeof(dev));  devDirty = false; }
+static void saveSch()  { prefs.putBytes("sch",  sch,   sizeof(sch)); }
+static void saveInp()  { prefs.putBytes("inp",  inp,   sizeof(inp)); }
+static void saveRule() { prefs.putBytes("rule", rule,  sizeof(rule)); }
+static void saveUsr()  { prefs.putBytes("usr",  users, sizeof(users)); }
+static void saveSes()  { prefs.putBytes("ses",  sess,  sizeof(sess)); }
+static void saveCfg()  { prefs.putBytes("cfg",  &cfg,  sizeof(cfg)); }
+
+static void loadAll() {
+  loadBlob("dev", dev, sizeof(dev));     loadBlob("sch", sch, sizeof(sch));
+  loadBlob("inp", inp, sizeof(inp));     loadBlob("rule", rule, sizeof(rule));
+  loadBlob("usr", users, sizeof(users)); loadBlob("ses", sess, sizeof(sess));
+  loadBlob("cfg", &cfg, sizeof(cfg));
+  if (cfg.magic != CFG_MAGIC) {
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.magic = CFG_MAGIC;
+    strlcpy(cfg.tz, "CET-1CEST,M3.5.0,M10.5.0/3", sizeof(cfg.tz));
+    cfg.lat = 59.33f; cfg.lon = 18.07f;
+  }
+}
+static void factoryReset() {
+  prefs.clear();
+  digitalWrite(PIN_LED_TX, HIGH); digitalWrite(PIN_LED_RX, HIGH);     // fast sken: återställt, släpp knappen
+  delay(800);
+#if PIN_BOOT >= 0
+  for (int i = 0; i < 3000 && !gpio_get_level((gpio_num_t)PIN_BOOT); i++) delay(10);   // vänta tills BOOT släpps
+#endif
+  ESP.restart();
+}
+
+// =====================================================================
+//  CC1101
+// =====================================================================
+#define CC_SRES  0x30
+#define CC_SRX   0x34
+#define CC_STX   0x35
+#define CC_SIDLE 0x36
+static SPISettings ccSpi(4000000, MSBFIRST, SPI_MODE0);
+
+static void ccSelect() {
+  SPI.beginTransaction(ccSpi);
+  digitalWrite(PIN_CSN, LOW);
+  uint32_t t = micros();                       // vänta tills kretsen är redo (MISO låg)
+  while (gpio_get_level((gpio_num_t)PIN_MISO) && micros() - t < 2000) {}
+}
+static void ccDeselect() { digitalWrite(PIN_CSN, HIGH); SPI.endTransaction(); }
+static void ccStrobe(uint8_t s) { ccSelect(); SPI.transfer(s); ccDeselect(); }
+static void ccWrite(uint8_t a, uint8_t v) { ccSelect(); SPI.transfer(a); SPI.transfer(v); ccDeselect(); }
+static uint8_t ccStatus(uint8_t a) { ccSelect(); SPI.transfer(a | 0xC0); uint8_t v = SPI.transfer(0); ccDeselect(); return v; }
+
+// Asynkron OOK, 433,92 MHz, 325 kHz mottagarbandbredd, ca 5 kBaud.
+// AGC-värdena (0x1B-0x1D) kan behöva justeras om räckvidden vid mottagning är dålig.
+static const uint8_t CC_INIT[][2] = {
+  {0x00, 0x0D},  // IOCFG2: seriell data ut (mottagning) på GDO2
+  {0x01, 0x2E},  // IOCFG1: MISO högohmig när CSN är hög
+  {0x02, 0x2E},  // IOCFG0: högohmig; GDO0 är dataingång vid sändning
+  {0x03, 0x47},  // FIFOTHR
+  {0x08, 0x32},  // PKTCTRL0: asynkront seriellt läge, ingen pakethantering
+  {0x0B, 0x06},  // FSCTRL1
+  {0x0D, 0x10}, {0x0E, 0xB0}, {0x0F, 0x71},   // FREQ: 433,92 MHz med 26 MHz kristall
+  {0x10, 0x57},  // MDMCFG4: 325 kHz bandbredd
+  {0x11, 0x93},  // MDMCFG3: ca 5 kBaud
+  {0x12, 0x30},  // MDMCFG2: ASK/OOK, ingen synk
+  {0x17, 0x00},  // MCSM1: ingen CCA, tillbaka till IDLE
+  {0x18, 0x18},  // MCSM0: kalibrera vid IDLE -> RX/TX
+  {0x19, 0x16},  // FOCCFG
+  {0x1B, 0x04}, {0x1C, 0x00}, {0x1D, 0x92},   // AGCCTRL2..0
+  {0x21, 0xB6},  // FREND1
+  {0x22, 0x11},  // FREND0: PATABLE index 1 för "1", index 0 för "0"
+  {0x23, 0xE9}, {0x24, 0x2A}, {0x25, 0x00}, {0x26, 0x1F},   // FSCAL3..0
+  {0x2C, 0x81}, {0x2D, 0x35}, {0x2E, 0x09},   // TEST2..0
+};
+
+static bool radioInit() {
+  pinMode(PIN_CSN, OUTPUT); digitalWrite(PIN_CSN, HIGH);
+  SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);
+  gpio_set_pull_mode((gpio_num_t)PIN_MISO, GPIO_PULLUP_ONLY);
+  digitalWrite(PIN_CSN, LOW); delayMicroseconds(10);
+  digitalWrite(PIN_CSN, HIGH); delayMicroseconds(50);
+  ccStrobe(CC_SRES); delay(2);
+  uint8_t ver = ccStatus(0x31);                // VERSION, normalt 0x14 eller 0x04
+  if (ver == 0x00 || ver == 0xFF) return false;
+  for (size_t i = 0; i < sizeof(CC_INIT) / 2; i++) ccWrite(CC_INIT[i][0], CC_INIT[i][1]);
+  ccSelect(); SPI.transfer(0x3E | 0x40); SPI.transfer(0x00); SPI.transfer(0xC0); ccDeselect();  // PATABLE: av / +10 dBm
+  ccStrobe(CC_SRX);
+  return true;
+}
+
+// =====================================================================
+//  Nexa: sändning
+// =====================================================================
+// Bit 1 = T hög, 5T låg, T hög, T låg.  Bit 0 = T hög, T låg, T hög, 5T låg.
+// Paket: start, 26 bitar sändar-ID, gruppbit, på/av-bit, 4 bitar kanal, [4 bitar dimnivå], stopp.
+static size_t nexaFrame(rmt_data_t *s, uint32_t code, uint8_t unit, uint8_t kind, uint8_t level) {
+  size_t n = 0;
+  auto sym = [&](uint16_t lowUs) {
+    s[n].level0 = 1; s[n].duration0 = NEXA_T; s[n].level1 = 0; s[n].duration1 = lowUs; n++;
+  };
+  auto bit = [&](bool b) { if (b) { sym(NEXA_T * 5); sym(NEXA_T); } else { sym(NEXA_T); sym(NEXA_T * 5); } };
+  sym(NEXA_T * 10 + NEXA_T / 2);                         // start
+  for (int i = 25; i >= 0; i--) bit((code >> i) & 1);
+  bit(false);                                            // gruppbit
+  if (kind == 2) { sym(NEXA_T); sym(NEXA_T); } else bit(kind == 1);
+  for (int i = 3; i >= 0; i--) bit((unit >> i) & 1);
+  if (kind == 2) for (int i = 3; i >= 0; i--) bit((level >> i) & 1);
+  sym(NEXA_T * 40);                                      // stopp och paus
+  return n;                                              // 66 eller 74 symboler
+}
+
+static void sendFrame(rmt_data_t *f, size_t n) {
+  if (rmtOk) { rmtWrite(PIN_GDO0, f, n, RMT_WAIT_FOR_EVER); return; }
+  for (size_t i = 0; i < n; i++) {                       // reserv om RMT inte gick att starta
+    digitalWrite(PIN_GDO0, HIGH); delayMicroseconds(f[i].duration0);
+    digitalWrite(PIN_GDO0, LOW);  delayMicroseconds(f[i].duration1);
+  }
+}
+
+static void radioTx(const TxCmd &c) {
+  rmt_data_t f[80];
+  size_t n = nexaFrame(f, c.code, c.unit, c.kind, c.level);
+  txBusy = true;
+  digitalWrite(PIN_LED_TX, HIGH);
+  if (radioOk) { ccStrobe(CC_SIDLE); ccStrobe(CC_STX); delay(2); }
+  for (uint8_t b = 0; b < c.bursts; b++) {
+    for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
+    if (b + 1 < c.bursts) delay(250);
+  }
+  if (radioOk) { ccStrobe(CC_SIDLE); ccStrobe(CC_SRX); }
+  txBusy = false;
+  txSeq++;
+  txLedUntil = millis() + 60;
+}
+
+static void queueTx(uint32_t code, uint8_t unit, uint8_t kind, uint8_t level, uint8_t bursts) {
+  uint8_t nx = (txHead + 1) % TXQ;
+  if (nx == txTail) return;                              // kön full
+  txq[txHead] = {code, unit, kind, level, bursts};
+  txHead = nx;
+}
+static void processTx() {
+  if (txTail == txHead || bootDownSince) return;
+  TxCmd c = txq[txTail];
+  txTail = (txTail + 1) % TXQ;
+  radioTx(c);
+}
+
+// =====================================================================
+//  Nexa: mottagning (avbrott på GDO2)
+// =====================================================================
+static void IRAM_ATTR rxIsr() {
+  static uint32_t last = 0, val = 0;
+  static uint8_t  count = 0, prevW = 0;
+  static bool     sync = false, highOk = false;
+  uint32_t now = micros();
+  uint32_t dur = now - last;
+  last = now;
+  if (txBusy) { sync = false; return; }
+  if (!gpio_get_level((gpio_num_t)PIN_GDO2)) {           // fallande flank: en hög puls är slut
+    highOk = (dur > 100 && dur < 700);
+    if (!highOk) sync = false;
+    return;
+  }
+  if (!highOk) { sync = false; return; }                 // stigande flank: ett lågt mellanrum är slut
+  if (dur > 2200 && dur < 3300) { sync = true; count = 0; val = 0; return; }   // start
+  if (!sync) return;
+  uint8_t w;
+  if (dur < 700) w = 0; else if (dur > 900 && dur < 1900) w = 1; else { sync = false; return; }
+  if (!(count & 1)) { prevW = w; count++; return; }      // första halvan av ett bitpar
+  if (prevW == w) { sync = false; return; }              // kort-kort (dimpaket) eller långt-långt: inget av/på-paket
+  val = (val << 1) | prevW;                              // långt-kort = 1, kort-långt = 0
+  if (++count < 64) return;
+  sync = false;
+  if (!rxReady) { rxRaw = val; rxReady = true; }
+}
+
+// =====================================================================
+//  Enheter, regler, scheman
+// =====================================================================
+static void devSet(int i, bool on, int level) {
+  if (i < 0 || i >= MAX_DEV || !dev[i].used) return;
+  Device &d = dev[i];
+  if (level >= 0 && d.type == 1) { d.level = level & 15; d.on = 1; queueTx(d.code, d.unit, 2, d.level, 1); }
+  else { d.on = on ? 1 : 0; queueTx(d.code, d.unit, d.on, 0, 1); }
+  devDirty = true; devDirtyAt = millis();
+}
+static void applyAct(uint8_t id, uint8_t act, uint8_t lvl) {
+  if (id >= MAX_DEV || !dev[id].used) return;
+  if (act == 0) devSet(id, false, -1);
+  else if (act == 1) devSet(id, true, -1);
+  else if (act == 2) devSet(id, true, lvl);
+  else devSet(id, !dev[id].on, -1);
+}
+
+static bool timeValid() { return time(nullptr) > 1600000000; }
+static bool localNow(struct tm &t) { if (!timeValid()) return false; time_t n = time(nullptr); localtime_r(&n, &t); return true; }
+
+// Soluppgång och solnedgång (NOAA:s förenklade formler). Returnerar 0 = normal,
+// 1 = solen går inte upp, 2 = solen går inte ner. Tider i minuter UTC.
+static int sunTimes(int yday, double lat, double lon, double &riseUtc, double &setUtc) {
+  const double PI_ = 3.14159265358979;
+  double g = 2 * PI_ / 365.0 * (yday - 1);
+  double eq = 229.18 * (0.000075 + 0.001868 * cos(g) - 0.032077 * sin(g) - 0.014615 * cos(2 * g) - 0.040849 * sin(2 * g));
+  double de = 0.006918 - 0.399912 * cos(g) + 0.070257 * sin(g) - 0.006758 * cos(2 * g) + 0.000907 * sin(2 * g)
+              - 0.002697 * cos(3 * g) + 0.00148 * sin(3 * g);
+  double la = lat * PI_ / 180;
+  double ch = cos(90.833 * PI_ / 180) / (cos(la) * cos(de)) - tan(la) * tan(de);
+  if (ch > 1) return 1;
+  if (ch < -1) return 2;
+  double ha = acos(ch) * 180 / PI_;
+  riseUtc = 720 - 4 * (lon + ha) - eq;
+  setUtc  = 720 - 4 * (lon - ha) - eq;
+  return 0;
+}
+static void updateSun(const struct tm &t) {
+  if (sunDay == t.tm_yday) return;
+  sunDay = t.tm_yday;
+  time_t n = time(nullptr); struct tm g; gmtime_r(&n, &g);
+  int offs = (t.tm_hour * 60 + t.tm_min) - (g.tm_hour * 60 + g.tm_min);
+  if (offs > 720) offs -= 1440;
+  if (offs < -720) offs += 1440;
+  double r, s;
+  sunKind = sunTimes(t.tm_yday + 1, cfg.lat, cfg.lon, r, s);
+  if (sunKind == 0) { sunRise = (int)lround(r) + offs; sunSet = (int)lround(s) + offs; }
+  else sunRise = sunSet = -1;
+}
+// 1 = mörkt, 0 = ljust, -1 = okänt (klockan inte synkad)
+static int isDark() {
+  struct tm t; if (!localNow(t)) return -1;
+  updateSun(t);
+  if (sunKind == 1) return 1;
+  if (sunKind == 2) return 0;
+  int m = t.tm_hour * 60 + t.tm_min;
+  return (m < sunRise || m >= sunSet) ? 1 : 0;
+}
+
+static void onRf(uint32_t raw) {
+  uint32_t code = raw >> 6; bool grp = (raw >> 5) & 1, on = (raw >> 4) & 1; uint8_t unit = raw & 15;
+  rxSeq++; rxLastCode = code; rxLastUnit = unit; rxLastOn = on;
+  rxLedUntil = millis() + 120;
+  // Håll enheternas läge i fas när någon använder en fjärrkontroll med samma kod
+  for (int i = 0; i < MAX_DEV; i++)
+    if (dev[i].used && dev[i].code == code && (grp || dev[i].unit == unit)) { dev[i].on = on; devDirty = true; devDirtyAt = millis(); }
+  for (int i = 0; i < MAX_INP; i++) {
+    if (!inp[i].used || inp[i].code != code || !(grp || inp[i].unit == unit)) continue;
+    inpLast[i] = millis() ? millis() : 1;
+    for (int r = 0; r < MAX_RULE; r++) {
+      Rule &x = rule[r];
+      if (!x.used || !x.en || x.inp != i) continue;
+      if (x.ev != 2 && x.ev != (on ? 1 : 0)) continue;
+      int dk = isDark();
+      if (x.cond == 1 && dk == 0) continue;
+      if (x.cond == 2 && dk == 1) continue;
+      applyAct(x.dev, x.act, x.lvl);
+      revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
+    }
+  }
+}
+static void handleRx() {
+  static uint32_t lastRaw = 0, lastRawAt = 0, lastEvt = 0, lastEvtAt = 0;
+  if (!rxReady) return;
+  uint32_t raw = rxRaw; rxReady = false;
+  uint32_t now = millis();
+  if (raw == lastRaw && now - lastRawAt < 400) {         // kräver två likadana paket i rad
+    if (raw == lastEvt && now - lastEvtAt < 800) lastEvtAt = now;   // samma knapptryckning
+    else { lastEvt = raw; lastEvtAt = now; onRf(raw); }
+  }
+  lastRaw = raw; lastRawAt = now;
+}
+static void handleReverts() {
+  uint32_t now = millis();
+  for (int r = 0; r < MAX_RULE; r++) {
+    if (!revertAt[r] || (int32_t)(now - revertAt[r]) < 0) continue;
+    revertAt[r] = 0;
+    Rule &x = rule[r];
+    if (!x.used) continue;
+    applyAct(x.dev, x.act == 0 ? 1 : x.act == 3 ? 3 : 0, x.lvl);
+  }
+}
+static void handleSchedules() {
+  static int lastMin = -1;
+  struct tm t; if (!localNow(t)) return;
+  int m = t.tm_hour * 60 + t.tm_min;
+  if (m == lastMin) return;
+  lastMin = m;
+  updateSun(t);
+  int wd = (t.tm_wday + 6) % 7;                          // måndag = 0
+  for (int i = 0; i < MAX_SCH; i++) {
+    Sched &s = sch[i];
+    if (!s.used || !s.en || !((s.days >> wd) & 1)) continue;
+    int at;
+    if (s.mode == 0) at = s.h * 60 + s.m;
+    else { int b = s.mode == 1 ? sunRise : sunSet; if (b < 0) continue; at = b + s.off; }
+    if (at == m) applyAct(s.dev, s.act, s.lvl);
+  }
+}
+
+// =====================================================================
+//  Användare och inloggning
+// =====================================================================
+static void pwHash(const uint8_t *salt, const String &pw, uint8_t *out) {
+  mbedtls_sha256_context c;
+  mbedtls_sha256_init(&c); mbedtls_sha256_starts(&c, 0);
+  mbedtls_sha256_update(&c, salt, 16);
+  mbedtls_sha256_update(&c, (const uint8_t *)pw.c_str(), pw.length());
+  mbedtls_sha256_finish(&c, out);
+  for (int i = 0; i < 2000; i++) {
+    mbedtls_sha256_starts(&c, 0);
+    mbedtls_sha256_update(&c, out, 32); mbedtls_sha256_update(&c, salt, 16);
+    mbedtls_sha256_finish(&c, out);
+  }
+  mbedtls_sha256_free(&c);
+}
+static bool eqConst(const uint8_t *a, const uint8_t *b, size_t n) { uint8_t d = 0; for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i]; return d == 0; }
+static void setPassword(User &u, const String &pw) { esp_fill_random(u.salt, 16); pwHash(u.salt, pw, u.hash); }
+static bool checkPassword(const User &u, const String &pw) { uint8_t h[32]; pwHash(u.salt, pw, h); return eqConst(h, u.hash, 32); }
+
+static int authUser() {
+  if (!server.hasHeader("Cookie")) return -1;
+  String c = server.header("Cookie");
+  int p = c.indexOf("ngw=");
+  if (p < 0 || (int)c.length() < p + 36) return -1;
+  uint8_t tok[16];
+  for (int i = 0; i < 16; i++) {
+    char h[3] = {c[p + 4 + 2 * i], c[p + 5 + 2 * i], 0}; char *e;
+    tok[i] = (uint8_t)strtoul(h, &e, 16);
+    if (*e) return -1;
+  }
+  for (int i = 0; i < MAX_SESS; i++)
+    if (sess[i].used && eqConst(sess[i].token, tok, 16) && sess[i].user < MAX_USER && users[sess[i].user].used) return sess[i].user;
+  return -1;
+}
+static void sendJson(int code, const String &s) { server.sendHeader("Cache-Control", "no-store"); server.send(code, "application/json", s); }
+static void sendOk() { sendJson(200, "{\"ok\":true}"); }
+static void sendErrCode(const char *msg, int code) { String s = "{\"ok\":false,\"err\":\""; s += msg; s += "\"}"; sendJson(code, s); }
+static void sendErr(const char *msg) { sendErrCode(msg, 200); }
+// Returnerar användarens index, eller -1 efter att ha svarat med 401/403.
+static int need(bool admin) {
+  int u = authUser();
+  if (u < 0) { sendErrCode("Inte inloggad.", 401); return -1; }
+  if (admin && !users[u].admin) { sendErrCode("Kräver administratör.", 403); return -1; }
+  return u;
+}
+// Får användaren u styra enhet d? Administratörer och användare med "alla enheter" får allt.
+static bool mayUse(int u, int d) { return users[u].admin || users[u].all || ((users[u].devs >> d) & 1); }
+static int argInt(const char *n, int def) { return server.hasArg(n) ? server.arg(n).toInt() : def; }
+static void setName(char *dst, size_t cap, String s) {
+  s.trim();
+  size_t n = s.length();
+  if (n > cap - 1) { n = cap - 1; while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--; }   // klipp inte mitt i ett UTF-8-tecken
+  memcpy(dst, s.c_str(), n); dst[n] = 0;
+  for (size_t i = 0; i < n; i++) if ((uint8_t)dst[i] < 0x20) dst[i] = ' ';
+}
+static void jStr(String &o, const char *s) {
+  o += '"';
+  for (; *s; s++) { char c = *s; if (c == '"' || c == '\\') { o += '\\'; o += c; } else if ((uint8_t)c < 0x20) o += ' '; else o += c; }
+  o += '"';
+}
+static void hm(String &o, int m) { char b[8]; m = ((m % 1440) + 1440) % 1440; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); o += b; }
+
+// =====================================================================
+//  Webb-API
+// =====================================================================
+static void hRoot() {
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", apMode ? SETUP_HTML : APP_HTML);
+}
+static void hState() {
+  int u = need(false); if (u < 0) return;
+  bool adm = users[u].admin;
+  struct tm t; bool tok = localNow(t);
+  if (tok) updateSun(t);
+  String o; o.reserve(6000);
+  o += "{\"fw\":\"" FW_VERSION "\",\"build\":\"" FW_BUILD "\",\"prevFw\":"; jStr(o, prevFw);
+  o += ",\"user\":"; jStr(o, users[u].name);
+  o += ",\"admin\":"; o += adm ? "true" : "false";
+  o += ",\"ssid\":"; jStr(o, WiFi.SSID().c_str());
+  o += ",\"ip\":\""; o += WiFi.localIP().toString();
+  o += "\",\"rssi\":"; o += (int)WiFi.RSSI();
+  o += ",\"up\":"; o += (uint32_t)(millis() / 1000);
+  o += ",\"timeOk\":"; o += tok ? "true" : "false";
+  o += ",\"time\":\""; if (tok) hm(o, t.tm_hour * 60 + t.tm_min);
+  o += "\",\"wd\":"; o += tok ? (t.tm_wday + 6) % 7 : 0;
+  o += ",\"sun\":{\"rise\":\""; if (tok && sunRise >= 0) hm(o, sunRise);
+  o += "\",\"set\":\""; if (tok && sunSet >= 0) hm(o, sunSet);
+  o += "\"},\"radio\":"; o += radioOk ? "true" : "false";
+  o += ",\"lat\":"; o += String(cfg.lat, 4); o += ",\"lon\":"; o += String(cfg.lon, 4);
+  o += ",\"tz\":"; jStr(o, cfg.tz);
+  o += ",\"rxSeq\":"; o += rxSeq; o += ",\"txSeq\":"; o += txSeq;
+  o += ",\"dev\":["; bool first = true;
+  for (int i = 0; i < MAX_DEV; i++) {
+    if (!dev[i].used || !mayUse(u, i)) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, dev[i].name);
+    o += ",\"type\":"; o += dev[i].type; o += ",\"code\":"; o += adm ? dev[i].code : 0;
+    o += ",\"unit\":"; o += dev[i].unit; o += ",\"fav\":"; o += dev[i].fav;
+    o += ",\"on\":"; o += dev[i].on; o += ",\"level\":"; o += dev[i].level; o += '}';
+  }
+  o += "],\"sch\":["; first = true;
+  for (int i = 0; adm && i < MAX_SCH; i++) {
+    if (!sch[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"dev\":"; o += sch[i].dev; o += ",\"en\":"; o += sch[i].en;
+    o += ",\"days\":"; o += sch[i].days; o += ",\"mode\":"; o += sch[i].mode; o += ",\"h\":"; o += sch[i].h;
+    o += ",\"m\":"; o += sch[i].m; o += ",\"off\":"; o += sch[i].off; o += ",\"act\":"; o += sch[i].act;
+    o += ",\"lvl\":"; o += sch[i].lvl; o += '}';
+  }
+  o += "],\"inp\":["; first = true;
+  for (int i = 0; adm && i < MAX_INP; i++) {
+    if (!inp[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, inp[i].name);
+    o += ",\"code\":"; o += inp[i].code; o += ",\"unit\":"; o += inp[i].unit;
+    o += ",\"last\":"; o += inpLast[i] ? (int)((millis() - inpLast[i]) / 1000) : -1; o += '}';
+  }
+  o += "],\"rule\":["; first = true;
+  for (int i = 0; adm && i < MAX_RULE; i++) {
+    if (!rule[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"en\":"; o += rule[i].en; o += ",\"inp\":"; o += rule[i].inp;
+    o += ",\"ev\":"; o += rule[i].ev; o += ",\"cond\":"; o += rule[i].cond; o += ",\"dev\":"; o += rule[i].dev;
+    o += ",\"act\":"; o += rule[i].act; o += ",\"lvl\":"; o += rule[i].lvl; o += ",\"revert\":"; o += rule[i].revert; o += '}';
+  }
+  o += "],\"users\":["; first = true;
+  for (int i = 0; adm && i < MAX_USER; i++) {
+    if (!users[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, users[i].name); o += ",\"admin\":"; o += users[i].admin;
+    o += ",\"all\":"; o += users[i].all; o += ",\"devs\":"; o += users[i].devs; o += '}';
+  }
+  o += "]}";
+  sendJson(200, o);
+}
+
+static void hLogin() {
+  uint32_t now = millis();
+  if (loginFails >= 5 && (int32_t)(now - loginLockUntil) < 0) { sendErr("För många försök. Vänta en minut."); return; }
+  String name = server.arg("user"), pw = server.arg("pw"); name.trim();
+  int u = -1;
+  for (int i = 0; i < MAX_USER; i++) if (users[i].used && name.equalsIgnoreCase(users[i].name)) u = i;
+  if (u < 0 || !checkPassword(users[u], pw)) {
+    if (++loginFails >= 5) loginLockUntil = now + 60000;
+    sendErr("Fel användarnamn eller lösenord.");
+    return;
+  }
+  loginFails = 0;
+  int s = -1;
+  for (int i = 0; i < MAX_SESS; i++) if (!sess[i].used) { s = i; break; }
+  if (s < 0) { s = nextSess; nextSess = (nextSess + 1) % MAX_SESS; }      // äldsta inloggningen får ge plats
+  sess[s].used = 1; sess[s].user = u; esp_fill_random(sess[s].token, 16);
+  saveSes();
+  char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", sess[s].token[i]);
+  String ck = "ngw="; ck += hex; ck += "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
+  server.sendHeader("Set-Cookie", ck);
+  sendOk();
+}
+static void hLogout() {
+  if (server.hasHeader("Cookie")) {
+    int u = authUser();
+    String c = server.header("Cookie"); int p = c.indexOf("ngw=");
+    if (u >= 0 && p >= 0)
+      for (int i = 0; i < MAX_SESS; i++) {
+        if (!sess[i].used) continue;
+        char hex[33]; for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", sess[i].token[k]);
+        if (c.substring(p + 4, p + 36).equalsIgnoreCase(hex)) sess[i].used = 0;
+      }
+    saveSes();
+  }
+  server.sendHeader("Set-Cookie", "ngw=; Path=/; Max-Age=0");
+  sendOk();
+}
+
+static void hDevSet() {
+  int u = need(false); if (u < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
+  if (!mayUse(u, id)) { sendErrCode("Du får inte styra den enheten.", 403); return; }
+  if (server.hasArg("lvl")) devSet(id, true, constrain(argInt("lvl", 0), 0, 15));
+  else devSet(id, argInt("on", 0) != 0, -1);
+  sendOk();
+}
+static void hAllOff() {
+  int u = need(false); if (u < 0) return;
+  for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && mayUse(u, i)) devSet(i, false, -1);
+  sendOk();
+}
+static void hDevSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  uint32_t code = strtoul(server.arg("code").c_str(), nullptr, 10);
+  if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
+  if (code < 1 || code > 0x3FFFFFF) { sendErr("Ogiltig radiokod."); return; }
+  if (id < 0) { for (int i = 0; i < MAX_DEV; i++) if (!dev[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler enheter."); return; } memset(&dev[id], 0, sizeof(Device)); dev[id].level = 15; }
+  else if (id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
+  Device &d = dev[id];
+  d.used = 1; setName(d.name, sizeof(d.name), server.arg("name"));
+  d.type = argInt("type", 0) ? 1 : 0; d.code = code; d.unit = constrain(argInt("unit", 0), 0, 15); d.fav = argInt("fav", 0) ? 1 : 0;
+  saveDev();
+  String o = "{\"ok\":true,\"id\":"; o += id; o += '}';
+  sendJson(200, o);
+}
+static void hDevDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_DEV) { sendErr("Enheten finns inte."); return; }
+  dev[id].used = 0;
+  for (int i = 0; i < MAX_USER; i++) users[i].devs &= ~(1UL << id);      // en ny enhet på samma plats ärver inga rättigheter
+  for (int i = 0; i < MAX_SCH; i++) if (sch[i].used && sch[i].dev == id) sch[i].used = 0;
+  for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && rule[i].dev == id) { rule[i].used = 0; revertAt[i] = 0; }
+  saveDev(); saveSch(); saveRule(); saveUsr();
+  sendOk();
+}
+static void hDevPair() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
+  bool on = argInt("on", 1) != 0;
+  dev[id].on = on;
+  queueTx(dev[id].code, dev[id].unit, on ? 1 : 0, 0, PAIR_BURSTS);
+  sendOk();
+}
+static void hSchSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1), d = argInt("dev", -1);
+  if (d < 0 || d >= MAX_DEV || !dev[d].used) { sendErr("Välj en enhet."); return; }
+  if (id < 0) { for (int i = 0; i < MAX_SCH; i++) if (!sch[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler scheman."); return; } }
+  else if (id >= MAX_SCH) { sendErr("Schemat finns inte."); return; }
+  Sched &s = sch[id];
+  memset(&s, 0, sizeof(s));
+  s.used = 1; s.dev = d; s.en = argInt("en", 1) ? 1 : 0; s.days = argInt("days", 127) & 127;
+  s.mode = constrain(argInt("mode", 0), 0, 2); s.h = constrain(argInt("h", 0), 0, 23); s.m = constrain(argInt("m", 0), 0, 59);
+  s.off = constrain(argInt("off", 0), -180, 180); s.act = constrain(argInt("act", 1), 0, 2); s.lvl = constrain(argInt("lvl", 15), 0, 15);
+  saveSch(); sendOk();
+}
+static void hSchDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id >= 0 && id < MAX_SCH) { sch[id].used = 0; saveSch(); }
+  sendOk();
+}
+static void hInpSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  uint32_t code = strtoul(server.arg("code").c_str(), nullptr, 10);
+  if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
+  if (code < 1 || code > 0x3FFFFFF) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
+  if (id < 0) { for (int i = 0; i < MAX_INP; i++) if (!inp[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sändare."); return; } inpLast[id] = 0; }
+  else if (id >= MAX_INP || !inp[id].used) { sendErr("Sändaren finns inte."); return; }
+  Input &x = inp[id];
+  x.used = 1; setName(x.name, sizeof(x.name), server.arg("name")); x.code = code; x.unit = constrain(argInt("unit", 0), 0, 15);
+  saveInp(); sendOk();
+}
+static void hInpDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_INP) { sendErr("Sändaren finns inte."); return; }
+  inp[id].used = 0;
+  for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && rule[i].inp == id) { rule[i].used = 0; revertAt[i] = 0; }
+  saveInp(); saveRule(); sendOk();
+}
+static void hRuleSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1), i = argInt("inp", -1), d = argInt("dev", -1);
+  if (i < 0 || i >= MAX_INP || !inp[i].used) { sendErr("Välj en sändare."); return; }
+  if (d < 0 || d >= MAX_DEV || !dev[d].used) { sendErr("Välj en enhet."); return; }
+  if (id < 0) { for (int k = 0; k < MAX_RULE; k++) if (!rule[k].used) { id = k; break; } if (id < 0) { sendErr("Det går inte att lägga till fler regler."); return; } }
+  else if (id >= MAX_RULE) { sendErr("Regeln finns inte."); return; }
+  Rule &x = rule[id];
+  memset(&x, 0, sizeof(x)); revertAt[id] = 0;
+  x.used = 1; x.en = argInt("en", 1) ? 1 : 0; x.inp = i; x.dev = d;
+  x.ev = constrain(argInt("ev", 1), 0, 2); x.cond = constrain(argInt("cond", 0), 0, 2);
+  x.act = constrain(argInt("act", 1), 0, 3); x.lvl = constrain(argInt("lvl", 15), 0, 15); x.revert = constrain(argInt("revert", 0), 0, 720);
+  saveRule(); sendOk();
+}
+static void hRuleDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id >= 0 && id < MAX_RULE) { rule[id].used = 0; revertAt[id] = 0; saveRule(); }
+  sendOk();
+}
+static void hRx() {
+  if (need(true) < 0) return;
+  String o = "{\"seq\":"; o += rxSeq; o += ",\"code\":"; o += rxLastCode; o += ",\"unit\":"; o += rxLastUnit; o += ",\"on\":"; o += rxLastOn; o += '}';
+  sendJson(200, o);
+}
+static void hSettings() {
+  if (need(true) < 0) return;
+  String tz = server.arg("tz");
+  if (tz.length() == 0 || tz.length() >= sizeof(cfg.tz)) { sendErr("Ogiltig tidszon."); return; }
+  cfg.lat = constrain(server.arg("lat").toFloat(), -90.0f, 90.0f);
+  cfg.lon = constrain(server.arg("lon").toFloat(), -180.0f, 180.0f);
+  strlcpy(cfg.tz, tz.c_str(), sizeof(cfg.tz));
+  saveCfg();
+  setenv("TZ", cfg.tz, 1); tzset();
+  sunDay = -1;
+  sendOk();
+}
+static void hPassword() {
+  int u = need(false); if (u < 0) return;
+  if (!checkPassword(users[u], server.arg("old"))) { sendErr("Nuvarande lösenord stämmer inte."); return; }
+  if (server.arg("new").length() < 6) { sendErr("Det nya lösenordet måste ha minst sex tecken."); return; }
+  setPassword(users[u], server.arg("new")); saveUsr();
+  sendOk();
+}
+static bool validUserName(const String &n) {
+  if (n.length() < 1 || n.length() > 20) return false;
+  for (size_t i = 0; i < n.length(); i++) {
+    uint8_t c = n[i];
+    if (!(isalnum(c) || c == '.' || c == '_' || c == '-' || c >= 0x80)) return false;
+  }
+  return true;
+}
+static void hUserSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  String name = server.arg("name"), pw = server.arg("pw"); name.trim();
+  if (!validUserName(name)) { sendErr("Användarnamnet får bara innehålla bokstäver, siffror, punkt, bindestreck och understreck."); return; }
+  for (int i = 0; i < MAX_USER; i++) if (users[i].used && i != id && name.equalsIgnoreCase(users[i].name)) { sendErr("Användarnamnet är upptaget."); return; }
+  if (id < 0) {
+    if (pw.length() < 6) { sendErr("Lösenordet måste ha minst sex tecken."); return; }
+    for (int i = 1; i < MAX_USER; i++) if (!users[i].used) { id = i; break; }
+    if (id < 0) { sendErr("Det går inte att lägga till fler användare."); return; }
+    memset(&users[id], 0, sizeof(User)); users[id].used = 1;
+  } else if (id < 1 || id >= MAX_USER || !users[id].used) { sendErr("Användaren finns inte."); return; }
+  else if (pw.length() > 0 && pw.length() < 6) { sendErr("Lösenordet måste ha minst sex tecken."); return; }
+  strlcpy(users[id].name, name.c_str(), sizeof(users[id].name));
+  users[id].all = argInt("all", 1) ? 1 : 0;
+  users[id].devs = strtoul(server.arg("devs").c_str(), nullptr, 10);
+  if (pw.length()) setPassword(users[id], pw);
+  saveUsr(); sendOk();
+}
+static void hUserDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 1 || id >= MAX_USER) { sendErr("Användaren kan inte tas bort."); return; }
+  users[id].used = 0;
+  for (int i = 0; i < MAX_SESS; i++) if (sess[i].used && sess[i].user == id) sess[i].used = 0;
+  saveUsr(); saveSes(); sendOk();
+}
+static void hWifi() {
+  if (need(true) < 0) return;
+  String ss = server.arg("ssid"); ss.trim();
+  if (ss.length() < 1 || ss.length() > 32 || server.arg("pass").length() > 64) { sendErr("Ogiltigt nätverksnamn eller lösenord."); return; }
+  strlcpy(cfg.ssid, ss.c_str(), sizeof(cfg.ssid)); strlcpy(cfg.pass, server.arg("pass").c_str(), sizeof(cfg.pass));
+  saveCfg(); sendOk();
+  rebootAt = millis() + 1500;
+}
+static void hReboot() { if (need(true) < 0) return; if (devDirty) saveDev(); sendOk(); rebootAt = millis() + 1000; }
+static void hFactory() {
+  int u = need(true); if (u < 0) return;
+  if (!checkPassword(users[u], server.arg("pw"))) { sendErr("Fel lösenord."); return; }
+  sendOk(); delay(300);
+  factoryReset();
+}
+static void hOtaDone() {
+  if (!otaAuth) { sendErrCode("Kräver administratör.", 403); return; }
+  if (otaStarted && !Update.hasError()) {
+    String o = "{\"ok\":true,\"ver\":"; jStr(o, otaVer); o += '}';
+    sendJson(200, o);
+    rebootAt = millis() + 1500;
+  } else {
+    txBusy = false;
+    sendErr(otaTagOk ? "Filen gick inte att installera. Försök igen." : "Filen är inte en 433 Gateway-firmware. Inget har ändrats.");
+  }
+}
+static void hOtaUpload() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    int u = authUser();
+    otaAuth = (u >= 0 && users[u].admin);
+    otaStarted = false; otaTagOk = false; otaVerDone = false; otaMatch = 0; otaVerLen = 0; otaVer[0] = 0;
+    if (otaAuth) { if (devDirty) saveDev(); txBusy = true; otaStarted = Update.begin(UPDATE_SIZE_UNKNOWN); }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!otaAuth || !otaStarted) return;
+    for (size_t i = 0; i < up.currentSize && !otaVerDone; i++) {          // leta efter versionsmärket i filen
+      char c = (char)up.buf[i];
+      if (!otaTagOk) {
+        if (c == FW_TAG[otaMatch]) { if (++otaMatch == FW_TAG_LEN) otaTagOk = true; }
+        else otaMatch = (c == FW_TAG[0]) ? 1 : 0;
+      } else if (c == ';' || otaVerLen >= sizeof(otaVer) - 1) { otaVer[otaVerLen] = 0; otaVerDone = true; }
+      else otaVer[otaVerLen++] = c;
+    }
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) otaStarted = false;
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!otaAuth || !otaStarted) return;
+    if (otaTagOk && otaVerDone) otaStarted = Update.end(true);            // först nu byts startpartitionen
+    else { Update.abort(); otaStarted = false; otaTagOk = false; }
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.abort(); otaStarted = false; txBusy = false;
+  }
+}
+
+// ----- Endast i AP-läge -----
+static void hScan() {
+  if (!apMode && need(true) < 0) return;
+  String o = "{\"configured\":"; o += users[0].used ? "true" : "false"; o += ",\"nets\":[";
+  int n = WiFi.scanNetworks();
+  bool first = true;
+  for (int i = 0; i < n && i < 24; i++) {
+    String ss = WiFi.SSID(i);
+    if (ss.length() == 0) continue;
+    bool dup = false;
+    for (int k = 0; k < i; k++) if (WiFi.SSID(k) == ss) dup = true;       // listan är sorterad på signalstyrka
+    if (dup) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"ssid\":"; jStr(o, ss.c_str()); o += ",\"rssi\":"; o += (int)WiFi.RSSI(i);
+    o += ",\"lock\":"; o += WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? 0 : 1; o += '}';
+  }
+  WiFi.scanDelete();
+  o += "]}";
+  sendJson(200, o);
+}
+static void hSetup() {
+  if (!apMode) { sendErrCode("Gatewayen är redan ansluten.", 403); return; }
+  String ss = server.arg("ssid"), pw = server.arg("adminpw"); ss.trim();
+  if (ss.length() < 1 || ss.length() > 32 || server.arg("pass").length() > 64) { sendErr("Ogiltigt nätverksnamn eller lösenord."); return; }
+  if (users[0].used) {
+    if (!checkPassword(users[0], pw)) { delay(1000); sendErr("Fel lösenord till 433 Gateway."); return; }
+  } else {
+    if (pw.length() < 6) { sendErr("Lösenordet måste ha minst sex tecken."); return; }
+    memset(&users[0], 0, sizeof(User));
+    users[0].used = 1; users[0].admin = 1; strlcpy(users[0].name, "admin", sizeof(users[0].name));
+    setPassword(users[0], pw); saveUsr();
+  }
+  strlcpy(cfg.ssid, ss.c_str(), sizeof(cfg.ssid)); strlcpy(cfg.pass, server.arg("pass").c_str(), sizeof(cfg.pass));
+  saveCfg(); sendOk();
+  rebootAt = millis() + 1500;
+}
+static void hNotFound() {
+  if (apMode) { server.sendHeader("Location", "http://192.168.4.1/"); server.send(302, "text/plain", ""); }
+  else server.send(404, "text/plain", "Not found");
+}
+
+static void webInit() {
+  static const char *HDRS[] = {"Cookie"};
+  server.collectHeaders(HDRS, 1);
+  server.on("/", HTTP_GET, hRoot);
+  server.on("/api/state", HTTP_GET, hState);
+  server.on("/api/rx", HTTP_GET, hRx);
+  server.on("/api/scan", HTTP_GET, hScan);
+  server.on("/api/setup", HTTP_POST, hSetup);
+  server.on("/api/login", HTTP_POST, hLogin);
+  server.on("/api/logout", HTTP_POST, hLogout);
+  server.on("/api/dev/set", HTTP_POST, hDevSet);
+  server.on("/api/alloff", HTTP_POST, hAllOff);
+  server.on("/api/dev/save", HTTP_POST, hDevSave);
+  server.on("/api/dev/del", HTTP_POST, hDevDel);
+  server.on("/api/dev/pair", HTTP_POST, hDevPair);
+  server.on("/api/sch/save", HTTP_POST, hSchSave);
+  server.on("/api/sch/del", HTTP_POST, hSchDel);
+  server.on("/api/inp/save", HTTP_POST, hInpSave);
+  server.on("/api/inp/del", HTTP_POST, hInpDel);
+  server.on("/api/rule/save", HTTP_POST, hRuleSave);
+  server.on("/api/rule/del", HTTP_POST, hRuleDel);
+  server.on("/api/settings", HTTP_POST, hSettings);
+  server.on("/api/password", HTTP_POST, hPassword);
+  server.on("/api/user/save", HTTP_POST, hUserSave);
+  server.on("/api/user/del", HTTP_POST, hUserDel);
+  server.on("/api/wifi", HTTP_POST, hWifi);
+  server.on("/api/reboot", HTTP_POST, hReboot);
+  server.on("/api/factory", HTTP_POST, hFactory);
+  server.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
+  server.onNotFound(hNotFound);
+  server.begin();
+}
+
+// =====================================================================
+//  Lysdioder, BOOT-knapp, WiFi
+// =====================================================================
+static void handleLeds() {
+  uint32_t now = millis();
+  bool tx, rx;
+  if (bootDownSince && now - bootDownSince > 2000) tx = rx = (now / 100) & 1;     // snabb blink: fabriksåterställning på väg
+  else if (apMode) tx = rx = (now / 400) & 1;                                     // AP-läge: båda blinkar
+  else { tx = (int32_t)(txLedUntil - now) > 0; rx = (int32_t)(rxLedUntil - now) > 0; }
+  digitalWrite(PIN_LED_TX, tx); digitalWrite(PIN_LED_RX, rx);
+}
+static void pollBoot() {
+#if PIN_BOOT >= 0
+  static uint32_t lastPoll = 0;
+  uint32_t now = millis();
+  if (now - lastPoll < 20) return;
+  lastPoll = now;
+  if (gpio_get_level((gpio_num_t)PIN_BOOT)) { bootDownSince = 0; return; }
+  if (!bootDownSince) bootDownSince = now ? now : 1;
+  if (now - bootDownSince >= 20000) factoryReset();
+#endif
+}
+static void startAp() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID);
+  dns.start(53, "*", WiFi.softAPIP());
+  apMode = true; apSince = millis();
+}
+static void startWifi() {
+  WiFi.persistent(false);
+  if (cfg.ssid[0] && users[0].used) {
+    WiFi.setHostname(HOSTNAME);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(cfg.ssid, cfg.pass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 45000) {
+      digitalWrite(PIN_LED_RX, (millis() / 250) & 1);                             // grön blink: ansluter
+      pollBoot();
+      delay(20);
+    }
+    digitalWrite(PIN_LED_RX, LOW);
+    if (WiFi.status() == WL_CONNECTED) {
+      MDNS.begin(MDNS_NAME); MDNS.addService("http", "tcp", 80);
+      configTzTime(cfg.tz, "pool.ntp.org", "time.cloudflare.com");
+      return;
+    }
+    WiFi.disconnect(true);
+  }
+  startAp();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED_TX, OUTPUT); pinMode(PIN_LED_RX, OUTPUT);
+  pinMode(PIN_GDO0, OUTPUT); digitalWrite(PIN_GDO0, LOW);
+  pinMode(PIN_GDO2, INPUT);
+#if PIN_BOOT >= 0
+  if (PIN_BOOT != PIN_MISO) pinMode(PIN_BOOT, INPUT_PULLUP);
+#endif
+  prefs.begin("ngw", false);
+  loadAll();
+  String was = prefs.getString("ver", "");                 // kom ihåg vilken version som kördes före en uppdatering
+  if (!(was == FW_VERSION)) { if (was.length()) prefs.putString("prev", was.c_str()); prefs.putString("ver", FW_VERSION); }
+  strlcpy(prevFw, prefs.getString("prev", "").c_str(), sizeof(prevFw));
+  radioOk = radioInit();
+  rmtOk = rmtInit(PIN_GDO0, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_2, 1000000);
+  attachInterrupt(digitalPinToInterrupt(PIN_GDO2), rxIsr, CHANGE);
+  Serial.printf("\n433 Gateway v%s (%s), radio %s\n", FW_VERSION, FW_BUILD, radioOk ? "OK" : "saknas");
+  startWifi();
+  webInit();
+  if (apMode) Serial.println("AP-lage: anslut till WiFi-natet " AP_SSID " och oppna http://192.168.4.1");
+  else Serial.printf("Ansluten: http://%s  eller  http://%s.local\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+}
+
+void loop() {
+  server.handleClient();
+  if (apMode) dns.processNextRequest();
+  pollBoot();
+  handleRx();
+  processTx();
+  handleSchedules();
+  handleReverts();
+  handleLeds();
+  uint32_t now = millis();
+  if (devDirty && now - devDirtyAt > 30000) saveDev();                            // spara lägen först när det varit lugnt en stund
+  if (rebootAt && (int32_t)(now - rebootAt) >= 0) { if (devDirty) saveDev(); ESP.restart(); }
+  // Reserv-AP efter misslyckad anslutning: försök med det sparade nätverket igen efter fem minuter
+  if (apMode && cfg.ssid[0] && now - apSince > 300000 && WiFi.softAPgetStationNum() == 0) ESP.restart();
+  delay(1);
+}
