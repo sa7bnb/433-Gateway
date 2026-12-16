@@ -5,16 +5,20 @@
   uppdatering via WiFi.
 
   Versionshistorik
-    v0.1  2026-12-16  Första versionen: Nexa självlärande sändning och mottagning,
-                      AP-setup, användare med enhetsbehörighet, scheman med soltider,
-                      automationer, uppdatering via WiFi, fabriksåterställning med BOOT.
+    v0.1  2026-12-16  Första versionen: Nexa självlärande och Biltema 35-0136, sändning och
+                      mottagning, parning, AP-setup, användare med enhetsbehörighet, scheman
+                      med soltider, automationer, uppdatering via WiFi, felsökning av radion,
+                      fabriksåterställning med BOOT.
 
-  433 MHz-gateway för Nexa självlärande (och kompatibla: Proove, Anslut, Telldus,
-  Luxorparts, KlikAanKlikUit, Intertechno, HomeEasy).
+  433 MHz-gateway för två system:
+    Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
+    KlikAanKlikUit, Intertechno, HomeEasy).
+    Biltema fjärrströmbrytare 35-0136 (protokollet GT-9000). Portalen räknar fram en ny
+    kod till varje enhet, eller spelar in en riktig fjärrkontrolls koder (se BILT_T).
 
   Kort:      Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 (Arduino-ESP32 core 3.x)
   Radio:     CC1101-modul, 433,92 MHz, asynkron OOK
-  Bibliotek: inga utöver ESP32-kärnan
+  Bibliotek: inga utöver ESP32-kärnan (SHA-256 till lösenorden ligger i den här filen)
 
   Koppling (samma på C3 och C5):
     CC1101 SCK   -> D8        CC1101 CSN  -> D5 (10k pull-up till 3V3)
@@ -25,12 +29,15 @@
   BOOT-knappen: håll in 20 s för fabriksåterställning.
     På XIAO ESP32-C3 sitter BOOT på GPIO9, samma ledning som D9/MISO. Det fungerar
     eftersom CC1101 släpper MISO när CSN är hög; knappen läses bara mellan SPI-anrop.
-    På XIAO ESP32-C5 antas BOOT sitta på GPIO28 (kontrollera mot kortets schema).
+    På XIAO ESP32-C5 sitter BOOT på GPIO28 enligt Seeeds pinlista.
 
   Arduino IDE:
+    Tools > Board: XIAO_ESP32C3 eller XIAO_ESP32C5. Saknas de i listan fungerar även
+    ESP32C3 Dev Module respektive ESP32C5 Dev Module.
     Tools > USB CDC On Boot: Enabled (D6/D7 används till lysdioder, inte till UART).
-    Tools > Partition Scheme måste ha två app-partitioner (standardvalet
-    "Default 4MB with spiffs" fungerar) för att uppdatering via WiFi ska gå.
+    Tools > Partition Scheme: "Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)".
+    Programmet är för stort för standardvalets 1,25 MB (1,32 MB på C5), och det måste
+    finnas två app-partitioner för att uppdatering via WiFi ska gå.
 */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -43,7 +50,6 @@
 #include <time.h>
 #include <math.h>
 #include "driver/gpio.h"
-#include "mbedtls/sha256.h"
 #include "esp_random.h"
 #include "web_ui.h"
 
@@ -58,26 +64,53 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define AP_SSID    "433-Gateway"
 
 // ---------- Pinnar ----------
-#define PIN_GDO0   D1
-#define PIN_GDO2   D4
-#define PIN_CSN    D5
-#define PIN_LED_TX D6
-#define PIN_LED_RX D7
-#define PIN_SCK    D8
-#define PIN_MISO   D9
-#define PIN_MOSI   D10
-#if CONFIG_IDF_TARGET_ESP32C3
-  #define PIN_BOOT 9
-#elif CONFIG_IDF_TARGET_ESP32C5
-  #define PIN_BOOT 28
+// GPIO-nummer per krets i stället för D-namnen, så att firmwaren går att kompilera både med
+// kortvalet XIAO och med ett allmänt "Dev Module"-val. Kommentaren visar XIAO-kortets märkning.
+#if CONFIG_IDF_TARGET_ESP32C3        // XIAO ESP32-C3
+  #define PIN_GDO0   3               // D1
+  #define PIN_GDO2   6               // D4
+  #define PIN_CSN    7               // D5
+  #define PIN_LED_TX 21              // D6
+  #define PIN_LED_RX 20              // D7
+  #define PIN_SCK    8               // D8
+  #define PIN_MISO   9               // D9
+  #define PIN_MOSI   10              // D10
+  #define PIN_BOOT   9
+#elif CONFIG_IDF_TARGET_ESP32C5      // XIAO ESP32-C5
+  #define PIN_GDO0   0               // D1
+  #define PIN_GDO2   23              // D4
+  #define PIN_CSN    24              // D5
+  #define PIN_LED_TX 11              // D6
+  #define PIN_LED_RX 12              // D7
+  #define PIN_SCK    8               // D8
+  #define PIN_MISO   9               // D9
+  #define PIN_MOSI   10              // D10
+  #define PIN_BOOT   28
 #else
-  #define PIN_BOOT -1
+  #error "433 Gateway är skriven för XIAO ESP32-C3 och XIAO ESP32-C5. Välj ett av de korten under Tools > Board."
 #endif
 
 // ---------- Nexa-protokollet ----------
 #define NEXA_T        260      // grundperiod i mikrosekunder
 #define NEXA_REPEATS  6        // antal paket per sändning
 #define PAIR_BURSTS   4        // antal sändningar vid parning
+
+// ---------- Biltema 35-0136 ----------
+// Uppmätt med rtl_433 på en fjärrkontroll: OOK, T ca 372 us, 24 bitar per paket.
+//   Synk  = T hög, 6T låg (före bitarna)
+//   Bit 1 = T hög, 3T låg        Bit 0 = 3T hög, T låg
+// Bitarna skrivs som rtl_433 visar dem (kort puls = 1). rc-switch visar samma paket
+// inverterat (protokoll 4 där). Fjärren sänder varje paket 12 gånger.
+// Varje knapp och kommando har fyra koder som fjärren växlar mellan. Koderna följer
+// protokollet GT-9000 version 1, känt från FHEM-modulen SD_GT (RFD-FHEM/RFFHEM): fjärr-ID,
+// knapp och läge kedjas ihop halvbyte för halvbyte med en tabell. Uträkningen görs i portalen
+// (web/app.html, biltEnc), som antingen räknar fram en ny kod eller spelar in en fjärrkontrolls.
+// Firmwaren sparar de åtta koderna per enhet och sänder dem i tur och ordning.
+#define BILT_T        372      // grundperiod i mikrosekunder
+#define BILT_REPEATS  12       // antal paket per sändning
+#define BILT_CODES    4        // koder per kommando
+#define PROTO_NEXA    0
+#define PROTO_BILT    1
 
 // ---------- Gränser ----------
 #define MAX_DEV   32
@@ -88,16 +121,20 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define MAX_SESS  10
 #define CFG_MAGIC 0x4E475731UL   // "NGW1"
 
-struct Device  { uint8_t used, type, unit, fav, on, level, rsv[2]; uint32_t code; char name[32]; };
+struct Device  { uint8_t used, type, unit, fav, on, level, proto, rsv; uint32_t code; char name[32]; };   // proto: PROTO_NEXA eller PROTO_BILT
+struct Codes   { uint32_t on[BILT_CODES], off[BILT_CODES]; };   // Biltema: 24-bitarskoder, 0 = tom plats
 struct Sched   { uint8_t used, dev, en, days, mode, h, m, act, lvl, rsv; int16_t off; };
-struct Input   { uint8_t used, unit, rsv[2]; uint32_t code; char name[32]; };
+struct Input   { uint8_t used, unit, proto, rsv; uint32_t code; char name[32]; };   // Biltema: code = fjärr-ID, unit = knappens halvbyte
 struct Rule    { uint8_t used, en, inp, ev, cond, dev, act, lvl; uint16_t revert; uint8_t rsv[2]; };
 struct User    { uint8_t used, admin, all, rsv; char name[24]; uint8_t salt[16]; uint8_t hash[32]; uint32_t devs; };   // devs: bitmask över tillåtna enheter
 struct Session { uint8_t used, user, rsv[2]; uint8_t token[16]; };
 struct Config  { uint32_t magic; char ssid[33]; char pass[65]; char tz[48]; float lat, lon; };
-struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts; };   // kind: 0 av, 1 på, 2 dimra
+struct Sha256  { uint32_t h[8]; uint8_t buf[64]; uint32_t len; uint64_t total; };
+struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts; };   // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar)
 
 static Device  dev[MAX_DEV];
+static Codes   cod[MAX_DEV];               // Biltema-koder, samma index som dev
+static uint8_t codIdx[MAX_DEV];            // nästa kod i tur
 static Sched   sch[MAX_SCH];
 static Input   inp[MAX_INP];
 static Rule    rule[MAX_RULE];
@@ -114,6 +151,8 @@ static uint32_t apSince = 0, rebootAt = 0, bootDownSince = 0;
 static uint32_t txLedUntil = 0, rxLedUntil = 0;
 static uint32_t txSeq = 0, rxSeq = 0;
 static uint32_t rxLastCode = 0; static uint8_t rxLastUnit = 0, rxLastOn = 0;
+#define BLOG 8
+static uint32_t bLog[BLOG], bSeq = 0;      // senast hörda Biltema-koder, till inspelningen i portalen
 static uint32_t inpLast[MAX_INP];          // millis när sändaren senast hördes, 0 = aldrig
 static uint32_t revertAt[MAX_RULE];        // millis när regeln ska återställa, 0 = ingen
 static bool     devDirty = false; static uint32_t devDirtyAt = 0;
@@ -130,6 +169,18 @@ static TxCmd   txq[TXQ]; static uint8_t txHead = 0, txTail = 0;
 static volatile bool     txBusy = false;
 static volatile bool     rxReady = false;
 static volatile uint32_t rxRaw = 0;
+static volatile bool     bReady = false;   // Biltema-paket
+static volatile uint32_t bRaw = 0;
+// Räknare till "Testa mottagning": flanker på GDO2, startpulser och hela paket per protokoll
+static volatile uint32_t dbgEdges = 0, dbgNexaSync = 0, dbgNexaFrames = 0, dbgBiltSync = 0, dbgBiltFrames = 0;
+static uint32_t dbgEps = 0;
+// Råinspelning: pulslängder från GDO2. capState: 0 vila, 1 väntar på signal, 2 spelar in, 3 klar, 4 ingen signal kom
+#define CAP_N 400
+static uint16_t capBuf[CAP_N];
+static volatile uint16_t capN = 0;
+static volatile uint8_t  capState = 0, capFirstHigh = 0;
+static int      capBase = 0, capMax = 0;
+static uint32_t capAt = 0;
 
 // =====================================================================
 //  Lagring
@@ -138,6 +189,7 @@ static void loadBlob(const char *k, void *p, size_t n) {
   if (prefs.getBytesLength(k) == n) prefs.getBytes(k, p, n); else memset(p, 0, n);
 }
 static void saveDev()  { prefs.putBytes("dev",  dev,   sizeof(dev));  devDirty = false; }
+static void saveCod()  { prefs.putBytes("cod",  cod,   sizeof(cod)); }
 static void saveSch()  { prefs.putBytes("sch",  sch,   sizeof(sch)); }
 static void saveInp()  { prefs.putBytes("inp",  inp,   sizeof(inp)); }
 static void saveRule() { prefs.putBytes("rule", rule,  sizeof(rule)); }
@@ -149,7 +201,7 @@ static void loadAll() {
   loadBlob("dev", dev, sizeof(dev));     loadBlob("sch", sch, sizeof(sch));
   loadBlob("inp", inp, sizeof(inp));     loadBlob("rule", rule, sizeof(rule));
   loadBlob("usr", users, sizeof(users)); loadBlob("ses", sess, sizeof(sess));
-  loadBlob("cfg", &cfg, sizeof(cfg));
+  loadBlob("cfg", &cfg, sizeof(cfg));     loadBlob("cod", cod, sizeof(cod));
   if (cfg.magic != CFG_MAGIC) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.magic = CFG_MAGIC;
@@ -174,6 +226,11 @@ static void factoryReset() {
 #define CC_SRX   0x34
 #define CC_STX   0x35
 #define CC_SIDLE 0x36
+#define CC_SFRX  0x3A
+#define CC_MARCSTATE 0x35
+#define CC_ST_IDLE 0x01
+#define CC_ST_RX   0x0D
+#define CC_ST_TX   0x13
 static SPISettings ccSpi(4000000, MSBFIRST, SPI_MODE0);
 
 static void ccSelect() {
@@ -186,6 +243,25 @@ static void ccDeselect() { digitalWrite(PIN_CSN, HIGH); SPI.endTransaction(); }
 static void ccStrobe(uint8_t s) { ccSelect(); SPI.transfer(s); ccDeselect(); }
 static void ccWrite(uint8_t a, uint8_t v) { ccSelect(); SPI.transfer(a); SPI.transfer(v); ccDeselect(); }
 static uint8_t ccStatus(uint8_t a) { ccSelect(); SPI.transfer(a | 0xC0); uint8_t v = SPI.transfer(0); ccDeselect(); return v; }
+
+static uint8_t ccState() { return ccStatus(CC_MARCSTATE) & 0x1F; }
+static bool ccWait(uint8_t want) {                       // vänta högst 3 ms på ett läge
+  for (int i = 0; i < 60; i++) { if (ccState() == want) return true; delayMicroseconds(50); }
+  return false;
+}
+// Byt till mottagning (CC_SRX) eller sändning (CC_STX). Kretsen måste ha hunnit till viloläget innan
+// nästa kommando ges: från sändning tar det en kvarts bitperiod (50 us vid 5 kBaud), och ett SRX
+// som kommer under tiden går förlorat. Därför väntas viloläget in och resultatet kontrolleras.
+static bool ccGoto(uint8_t strobe) {
+  uint8_t want = strobe == CC_STX ? CC_ST_TX : CC_ST_RX;
+  for (int k = 0; k < 3; k++) {
+    ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE);
+    if (strobe == CC_SRX) ccStrobe(CC_SFRX);
+    ccStrobe(strobe);
+    if (ccWait(want)) return true;
+  }
+  return false;
+}
 
 // Asynkron OOK, 433,92 MHz, 325 kHz mottagarbandbredd, ca 5 kBaud.
 // AGC-värdena (0x1B-0x1D) kan behöva justeras om räckvidden vid mottagning är dålig.
@@ -221,7 +297,7 @@ static bool radioInit() {
   if (ver == 0x00 || ver == 0xFF) return false;
   for (size_t i = 0; i < sizeof(CC_INIT) / 2; i++) ccWrite(CC_INIT[i][0], CC_INIT[i][1]);
   ccSelect(); SPI.transfer(0x3E | 0x40); SPI.transfer(0x00); SPI.transfer(0xC0); ccDeselect();  // PATABLE: av / +10 dBm
-  ccStrobe(CC_SRX);
+  ccGoto(CC_SRX);
   return true;
 }
 
@@ -246,6 +322,15 @@ static size_t nexaFrame(rmt_data_t *s, uint32_t code, uint8_t unit, uint8_t kind
   return n;                                              // 66 eller 74 symboler
 }
 
+// Biltema: synk och 24 bitar, 25 symboler.
+static size_t biltFrame(rmt_data_t *s, uint32_t code) {
+  size_t n = 0;
+  auto sym = [&](uint16_t hi, uint16_t lo) { s[n].level0 = 1; s[n].duration0 = hi; s[n].level1 = 0; s[n].duration1 = lo; n++; };
+  sym(BILT_T, BILT_T * 6);
+  for (int i = 23; i >= 0; i--) { if ((code >> i) & 1) sym(BILT_T, BILT_T * 3); else sym(BILT_T * 3, BILT_T); }
+  return n;
+}
+
 static void sendFrame(rmt_data_t *f, size_t n) {
   if (rmtOk) { rmtWrite(PIN_GDO0, f, n, RMT_WAIT_FOR_EVER); return; }
   for (size_t i = 0; i < n; i++) {                       // reserv om RMT inte gick att starta
@@ -254,17 +339,25 @@ static void sendFrame(rmt_data_t *f, size_t n) {
   }
 }
 
+static rmt_data_t biltBuf[BILT_REPEATS * 25];            // en hel Biltema-sändning
 static void radioTx(const TxCmd &c) {
   rmt_data_t f[80];
-  size_t n = nexaFrame(f, c.code, c.unit, c.kind, c.level);
+  bool bilt = c.kind == 3;
+  size_t n = bilt ? biltFrame(f, c.code) : nexaFrame(f, c.code, c.unit, c.kind, c.level);
+  // Biltema-paketen har ingen paus emellan, så alla tolv läggs i en buffert och går ut i ett svep.
+  // Annars hamnar programmets fördröjning mellan två anrop mitt i pulståget.
+  if (bilt) for (uint8_t r = 0; r < BILT_REPEATS; r++) memcpy(biltBuf + r * n, f, n * sizeof(rmt_data_t));
   txBusy = true;
+  gpio_intr_disable((gpio_num_t)PIN_GDO2);               // brusflanker från mottagaren ska inte störa tidhållningen
   digitalWrite(PIN_LED_TX, HIGH);
-  if (radioOk) { ccStrobe(CC_SIDLE); ccStrobe(CC_STX); delay(2); }
+  if (radioOk) { ccGoto(CC_STX); delay(1); }
   for (uint8_t b = 0; b < c.bursts; b++) {
-    for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
+    if (bilt) { sendFrame(biltBuf, n * BILT_REPEATS); delay(12); }   // tystnad efter sista paketet, som fjärren
+    else for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
     if (b + 1 < c.bursts) delay(250);
   }
-  if (radioOk) { ccStrobe(CC_SIDLE); ccStrobe(CC_SRX); }
+  if (radioOk) ccGoto(CC_SRX);
+  gpio_intr_enable((gpio_num_t)PIN_GDO2);
   txBusy = false;
   txSeq++;
   txLedUntil = millis() + 60;
@@ -284,23 +377,41 @@ static void processTx() {
 }
 
 // =====================================================================
-//  Nexa: mottagning (avbrott på GDO2)
+//  Mottagning, Nexa och Biltema (avbrott på GDO2)
 // =====================================================================
 static void IRAM_ATTR rxIsr() {
-  static uint32_t last = 0, val = 0;
-  static uint8_t  count = 0, prevW = 0;
-  static bool     sync = false, highOk = false;
+  static uint32_t last = 0, val = 0, hi = 0, bval = 0;
+  static uint8_t  count = 0, prevW = 0, bcount = 0;
+  static bool     sync = false, highOk = false, bsync = false;
   uint32_t now = micros();
   uint32_t dur = now - last;
   last = now;
-  if (txBusy) { sync = false; return; }
+  if (txBusy) { sync = false; bsync = false; return; }
+  dbgEdges++;
+  if (capState == 2) {                                   // råinspelning: längden på perioden som just tog slut
+    if (capN == 0) capFirstHigh = !gpio_get_level((gpio_num_t)PIN_GDO2);
+    capBuf[capN++] = dur > 65535 ? 65535 : (uint16_t)dur;
+    if (capN >= CAP_N) capState = 3;
+  }
   if (!gpio_get_level((gpio_num_t)PIN_GDO2)) {           // fallande flank: en hög puls är slut
+    hi = dur;
     highOk = (dur > 100 && dur < 700);
     if (!highOk) sync = false;
     return;
   }
-  if (!highOk) { sync = false; return; }                 // stigande flank: ett lågt mellanrum är slut
-  if (dur > 2200 && dur < 3300) { sync = true; count = 0; val = 0; return; }   // start
+  // Stigande flank: ett lågt mellanrum är slut. hi = pulsen före, dur = mellanrummet.
+  // Biltema: kort puls + 6T = synk, kort puls + långt mellanrum = 1, lång puls + kort mellanrum = 0.
+  bool ps = hi > 180 && hi < 650, pl = hi > 800 && hi < 1500;
+  if (ps && dur > 1800 && dur < 2700) { bsync = true; bcount = 0; bval = 0; dbgBiltSync++; }
+  else if (bsync) {
+    if (ps && dur > 800 && dur < 1500) { bval = (bval << 1) | 1; bcount++; }
+    else if (pl && dur > 150 && dur < 650) { bval <<= 1; bcount++; }
+    else bsync = false;
+    if (bsync && bcount == 24) { bsync = false; dbgBiltFrames++; if (!bReady) { bRaw = bval; bReady = true; } }
+  }
+  // Nexa
+  if (!highOk) { sync = false; return; }
+  if (dur > 2200 && dur < 3300) { sync = true; count = 0; val = 0; dbgNexaSync++; return; }   // start
   if (!sync) return;
   uint8_t w;
   if (dur < 700) w = 0; else if (dur > 900 && dur < 1900) w = 1; else { sync = false; return; }
@@ -309,15 +420,32 @@ static void IRAM_ATTR rxIsr() {
   val = (val << 1) | prevW;                              // långt-kort = 1, kort-långt = 0
   if (++count < 64) return;
   sync = false;
+  dbgNexaFrames++;
   if (!rxReady) { rxRaw = val; rxReady = true; }
 }
 
 // =====================================================================
 //  Enheter, regler, scheman
 // =====================================================================
+// Nästa Biltema-kod i tur för enhet i, 0 om ingen finns.
+static uint32_t biltPick(int i, bool on) {
+  uint32_t *a = on ? cod[i].on : cod[i].off;
+  for (int k = 0; k < BILT_CODES; k++) {
+    uint8_t x = (codIdx[i] + k) % BILT_CODES;
+    if (a[x]) { codIdx[i] = (x + 1) % BILT_CODES; return a[x]; }
+  }
+  return 0;
+}
 static void devSet(int i, bool on, int level) {
   if (i < 0 || i >= MAX_DEV || !dev[i].used) return;
   Device &d = dev[i];
+  if (d.proto == PROTO_BILT) {
+    uint32_t c = biltPick(i, on);
+    if (!c) return;                                      // ingen kod inspelad för det kommandot
+    d.on = on ? 1 : 0; queueTx(c, 0, 3, 0, 1);
+    devDirty = true; devDirtyAt = millis();
+    return;
+  }
   if (level >= 0 && d.type == 1) { d.level = level & 15; d.on = 1; queueTx(d.code, d.unit, 2, d.level, 1); }
   else { d.on = on ? 1 : 0; queueTx(d.code, d.unit, d.on, 0, 1); }
   devDirty = true; devDirtyAt = millis();
@@ -372,33 +500,84 @@ static int isDark() {
   return (m < sunRise || m >= sunSet) ? 1 : 0;
 }
 
+// En sändare har hörts: kör reglerna som hör till den.
+static void fireInput(int i, bool on) {
+  inpLast[i] = millis() ? millis() : 1;
+  for (int r = 0; r < MAX_RULE; r++) {
+    Rule &x = rule[r];
+    if (!x.used || !x.en || x.inp != i) continue;
+    if (x.ev != 2 && x.ev != (on ? 1 : 0)) continue;
+    int dk = isDark();
+    if (x.cond == 1 && dk == 0) continue;
+    if (x.cond == 2 && dk == 1) continue;
+    applyAct(x.dev, x.act, x.lvl);
+    revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
+  }
+}
+// Biltema 35-0136 använder GT-9000 version 1 (känt från FHEM-modulen SD_GT). Koden är sex halvbytes:
+// fjärr-ID, tre kedjade halvbytes, läge och knapp. Tabellerna står i rc-switch-form, den mottagna
+// koden är inverterad mot den. Ger 1 = på, 0 = av, -1 = inte en giltig kod.
+#define BILT_ALL 2                                       // knappen Alla
+static const uint8_t GT_H[16] = { 0, 9, 15, 4, 10, 13, 5, 11, 3, 2, 1, 7, 14, 6, 12, 8 };
+static int biltDecode(uint32_t code, uint16_t &sys, uint8_t &unit) {
+  uint32_t v = ~code & 0xFFFFFF;
+  uint8_t n[6]; for (int i = 0; i < 6; i++) n[i] = (v >> (20 - 4 * i)) & 15;
+  sys = (uint16_t)(n[0] << 12 | (n[2] ^ GT_H[n[1]]) << 8 | (n[3] ^ GT_H[n[2]]) << 4 | (n[4] ^ GT_H[n[3]]));
+  unit = n[5];
+  uint16_t on, off;                                      // tillåtna lägen per knapp, en bit per värde
+  switch (unit) {
+    case 12:       on = 0x0462; off = 0x0984; break;     // A
+    case 5:        on = 0xC009; off = 0x3210; break;     // B
+    case 14:       on = 0x0984; off = 0x0462; break;     // C
+    case 7:        on = 0x3210; off = 0xC009; break;     // D
+    case BILT_ALL: on = 0x0984; off = 0x0462; break;
+    default: return -1;
+  }
+  if (on >> n[4] & 1) return 1;
+  if (off >> n[4] & 1) return 0;
+  return -1;
+}
+
 static void onRf(uint32_t raw) {
   uint32_t code = raw >> 6; bool grp = (raw >> 5) & 1, on = (raw >> 4) & 1; uint8_t unit = raw & 15;
   rxSeq++; rxLastCode = code; rxLastUnit = unit; rxLastOn = on;
   rxLedUntil = millis() + 120;
   // Håll enheternas läge i fas när någon använder en fjärrkontroll med samma kod
   for (int i = 0; i < MAX_DEV; i++)
-    if (dev[i].used && dev[i].code == code && (grp || dev[i].unit == unit)) { dev[i].on = on; devDirty = true; devDirtyAt = millis(); }
-  for (int i = 0; i < MAX_INP; i++) {
-    if (!inp[i].used || inp[i].code != code || !(grp || inp[i].unit == unit)) continue;
-    inpLast[i] = millis() ? millis() : 1;
-    for (int r = 0; r < MAX_RULE; r++) {
-      Rule &x = rule[r];
-      if (!x.used || !x.en || x.inp != i) continue;
-      if (x.ev != 2 && x.ev != (on ? 1 : 0)) continue;
-      int dk = isDark();
-      if (x.cond == 1 && dk == 0) continue;
-      if (x.cond == 2 && dk == 1) continue;
-      applyAct(x.dev, x.act, x.lvl);
-      revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
+    if (dev[i].used && dev[i].proto == PROTO_NEXA && dev[i].code == code && (grp || dev[i].unit == unit)) { dev[i].on = on; devDirty = true; devDirtyAt = millis(); }
+  for (int i = 0; i < MAX_INP; i++)
+    if (inp[i].used && inp[i].proto == PROTO_NEXA && inp[i].code == code && (grp || inp[i].unit == unit)) fireInput(i, on);
+}
+// Ett Biltema-paket har hörts: spara det till inspelningen, håll enheternas läge i fas och kör reglerna.
+static void onBilt(uint32_t code) {
+  bLog[bSeq % BLOG] = code; bSeq++;
+  rxLedUntil = millis() + 120;
+  for (int i = 0; i < MAX_DEV; i++) {
+    if (!dev[i].used || dev[i].proto != PROTO_BILT) continue;
+    for (int k = 0; k < BILT_CODES; k++) {
+      if (cod[i].on[k] == code)  { dev[i].on = 1; devDirty = true; devDirtyAt = millis(); }
+      if (cod[i].off[k] == code) { dev[i].on = 0; devDirty = true; devDirtyAt = millis(); }
     }
   }
+  uint16_t sys; uint8_t unit; int on = biltDecode(code, sys, unit);
+  if (on < 0) return;
+  for (int i = 0; i < MAX_INP; i++)                      // knappen Alla gäller fjärrens alla knappar
+    if (inp[i].used && inp[i].proto == PROTO_BILT && inp[i].code == sys && (unit == BILT_ALL || inp[i].unit == unit)) fireInput(i, on == 1);
 }
 static void handleRx() {
   static uint32_t lastRaw = 0, lastRawAt = 0, lastEvt = 0, lastEvtAt = 0;
+  static uint32_t bLast = 0, bLastAt = 0, bEvt = 0, bEvtAt = 0;
+  uint32_t now = millis();
+  if (bReady) {
+    uint32_t c = bRaw; bReady = false;
+    if (c && c == bLast && now - bLastAt < 400) {        // kräver två likadana paket i rad
+      if (c == bEvt && now - bEvtAt < 800) bEvtAt = now; // samma knapptryckning
+      else { bEvt = c; bEvtAt = now; onBilt(c); }
+    }
+    bLast = c; bLastAt = now;
+  }
   if (!rxReady) return;
   uint32_t raw = rxRaw; rxReady = false;
-  uint32_t now = millis();
   if (raw == lastRaw && now - lastRawAt < 400) {         // kräver två likadana paket i rad
     if (raw == lastEvt && now - lastEvtAt < 800) lastEvtAt = now;   // samma knapptryckning
     else { lastEvt = raw; lastEvtAt = now; onRf(raw); }
@@ -436,18 +615,52 @@ static void handleSchedules() {
 // =====================================================================
 //  Användare och inloggning
 // =====================================================================
-static void pwHash(const uint8_t *salt, const String &pw, uint8_t *out) {
-  mbedtls_sha256_context c;
-  mbedtls_sha256_init(&c); mbedtls_sha256_starts(&c, 0);
-  mbedtls_sha256_update(&c, salt, 16);
-  mbedtls_sha256_update(&c, (const uint8_t *)pw.c_str(), pw.length());
-  mbedtls_sha256_finish(&c, out);
-  for (int i = 0; i < 2000; i++) {
-    mbedtls_sha256_starts(&c, 0);
-    mbedtls_sha256_update(&c, out, 32); mbedtls_sha256_update(&c, salt, 16);
-    mbedtls_sha256_finish(&c, out);
+// SHA-256 (FIPS 180-4). Fristående, så att firmwaren inte beror på vilken mbedTLS-version
+// ESP32-kärnan råkar ha.
+static const uint32_t SHA_K[64] = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+static inline uint32_t shaRor(uint32_t x, uint8_t n) { return (x >> n) | (x << (32 - n)); }
+static void shaBlock(Sha256 &s, const uint8_t *p) {
+  uint32_t w[64], v[8];
+  for (int i = 0; i < 16; i++) w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) | p[4 * i + 3];
+  for (int i = 16; i < 64; i++)
+    w[i] = w[i - 16] + (shaRor(w[i - 15], 7) ^ shaRor(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] + (shaRor(w[i - 2], 17) ^ shaRor(w[i - 2], 19) ^ (w[i - 2] >> 10));
+  memcpy(v, s.h, sizeof(v));
+  for (int i = 0; i < 64; i++) {
+    uint32_t t1 = v[7] + (shaRor(v[4], 6) ^ shaRor(v[4], 11) ^ shaRor(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + SHA_K[i] + w[i];
+    uint32_t t2 = (shaRor(v[0], 2) ^ shaRor(v[0], 13) ^ shaRor(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+    v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1; v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + t2;
   }
-  mbedtls_sha256_free(&c);
+  for (int i = 0; i < 8; i++) s.h[i] += v[i];
+}
+static void shaInit(Sha256 &s) {
+  static const uint32_t H0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  memcpy(s.h, H0, sizeof(H0)); s.len = 0; s.total = 0;
+}
+static void shaUpdate(Sha256 &s, const uint8_t *d, size_t n) {
+  s.total += n;
+  while (n--) { s.buf[s.len++] = *d++; if (s.len == 64) { shaBlock(s, s.buf); s.len = 0; } }
+}
+static void shaFinal(Sha256 &s, uint8_t *out) {
+  uint64_t bits = s.total * 8; uint8_t b = 0x80, l[8];
+  shaUpdate(s, &b, 1); b = 0;
+  while (s.len != 56) shaUpdate(s, &b, 1);
+  for (int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (56 - 8 * i));
+  shaUpdate(s, l, 8);
+  for (int i = 0; i < 8; i++) { out[4 * i] = s.h[i] >> 24; out[4 * i + 1] = s.h[i] >> 16; out[4 * i + 2] = s.h[i] >> 8; out[4 * i + 3] = s.h[i]; }
+}
+// Lösenord: SHA-256 över salt och lösenord, sedan 2000 varv över resultat och salt.
+static void pwHash(const uint8_t *salt, const String &pw, uint8_t *out) {
+  Sha256 c;
+  shaInit(c); shaUpdate(c, salt, 16); shaUpdate(c, (const uint8_t *)pw.c_str(), pw.length()); shaFinal(c, out);
+  for (int i = 0; i < 2000; i++) { shaInit(c); shaUpdate(c, out, 32); shaUpdate(c, salt, 16); shaFinal(c, out); }
 }
 static bool eqConst(const uint8_t *a, const uint8_t *b, size_t n) { uint8_t d = 0; for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i]; return d == 0; }
 static void setPassword(User &u, const String &pw) { esp_fill_random(u.salt, 16); pwHash(u.salt, pw, u.hash); }
@@ -494,6 +707,28 @@ static void jStr(String &o, const char *s) {
   for (; *s; s++) { char c = *s; if (c == '"' || c == '\\') { o += '\\'; o += c; } else if ((uint8_t)c < 0x20) o += ' '; else o += c; }
   o += '"';
 }
+// Biltema-koder som text ("C0B4A3 C96C93") och tillbaka. parseCodes returnerar antal koder, -1 vid fel.
+static void codesStr(String &o, const uint32_t *a) {
+  bool first = true; char b[12];
+  for (int k = 0; k < BILT_CODES; k++) { if (!a[k]) continue; if (!first) o += ' '; first = false; snprintf(b, sizeof(b), "%06lX", (unsigned long)(a[k] & 0xFFFFFF)); o += b; }
+}
+static bool codeSep(char c) { return c == ' ' || c == ',' || c == ';' || c == '\t' || c == '\r' || c == '\n'; }
+static int parseCodes(const String &str, uint32_t *out) {
+  int n = 0; const char *p = str.c_str();
+  memset(out, 0, BILT_CODES * sizeof(uint32_t));
+  for (;;) {
+    while (codeSep(*p)) p++;
+    if (!*p) return n;
+    const char *q = p; uint32_t v = 0;
+    while (isxdigit((unsigned char)*q)) { char c = *q++; v = (v << 4) | (uint32_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10); if (q - p > 6) return -1; }
+    if (q == p || (*q && !codeSep(*q)) || v == 0) return -1;
+    p = q;
+    bool dup = false; for (int k = 0; k < n; k++) if (out[k] == v) dup = true;
+    if (dup) continue;
+    if (n >= BILT_CODES) return -1;
+    out[n++] = v;
+  }
+}
 static void hm(String &o, int m) { char b[8]; m = ((m % 1440) + 1440) % 1440; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); o += b; }
 
 // =====================================================================
@@ -531,7 +766,9 @@ static void hState() {
     if (!first) o += ',';
     first = false;
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, dev[i].name);
-    o += ",\"type\":"; o += dev[i].type; o += ",\"code\":"; o += adm ? dev[i].code : 0;
+    o += ",\"type\":"; o += dev[i].type; o += ",\"proto\":"; o += dev[i].proto;
+    if (adm && dev[i].proto == PROTO_BILT) { o += ",\"con\":\""; codesStr(o, cod[i].on); o += "\",\"coff\":\""; codesStr(o, cod[i].off); o += "\""; }
+    o += ",\"code\":"; o += adm ? dev[i].code : 0;
     o += ",\"unit\":"; o += dev[i].unit; o += ",\"fav\":"; o += dev[i].fav;
     o += ",\"on\":"; o += dev[i].on; o += ",\"level\":"; o += dev[i].level; o += '}';
   }
@@ -551,7 +788,7 @@ static void hState() {
     if (!first) o += ',';
     first = false;
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, inp[i].name);
-    o += ",\"code\":"; o += inp[i].code; o += ",\"unit\":"; o += inp[i].unit;
+    o += ",\"proto\":"; o += inp[i].proto; o += ",\"code\":"; o += inp[i].code; o += ",\"unit\":"; o += inp[i].unit;
     o += ",\"last\":"; o += inpLast[i] ? (int)((millis() - inpLast[i]) / 1000) : -1; o += '}';
   }
   o += "],\"rule\":["; first = true;
@@ -630,15 +867,24 @@ static void hAllOff() {
 static void hDevSave() {
   if (need(true) < 0) return;
   int id = argInt("id", -1);
-  uint32_t code = strtoul(server.arg("code").c_str(), nullptr, 10);
+  bool bilt = argInt("proto", 0) == PROTO_BILT;
+  uint32_t code = bilt ? 0 : strtoul(server.arg("code").c_str(), nullptr, 10);
+  Codes nc; memset(&nc, 0, sizeof(nc));
   if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
-  if (code < 1 || code > 0x3FFFFFF) { sendErr("Ogiltig radiokod."); return; }
+  if (bilt) {
+    int a = parseCodes(server.arg("con"), nc.on), b = parseCodes(server.arg("coff"), nc.off);
+    if (a < 0 || b < 0) { sendErr("Skriv högst fyra koder per rad, sex tecken var, till exempel C0B4A3."); return; }
+    if (a == 0 || b == 0) { sendErr("Spela in minst en kod för På och en för Av."); return; }
+    for (int i = 0; i < a; i++) for (int k = 0; k < b; k++) if (nc.on[i] == nc.off[k]) { sendErr("Samma kod kan inte vara både På och Av."); return; }
+  } else if (code < 1 || code > 0x3FFFFFF) { sendErr("Ogiltig radiokod."); return; }
   if (id < 0) { for (int i = 0; i < MAX_DEV; i++) if (!dev[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler enheter."); return; } memset(&dev[id], 0, sizeof(Device)); dev[id].level = 15; }
   else if (id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
   Device &d = dev[id];
   d.used = 1; setName(d.name, sizeof(d.name), server.arg("name"));
-  d.type = argInt("type", 0) ? 1 : 0; d.code = code; d.unit = constrain(argInt("unit", 0), 0, 15); d.fav = argInt("fav", 0) ? 1 : 0;
-  saveDev();
+  d.proto = bilt ? PROTO_BILT : PROTO_NEXA;
+  d.type = (!bilt && argInt("type", 0)) ? 1 : 0; d.code = code; d.unit = bilt ? 0 : constrain(argInt("unit", 0), 0, 15); d.fav = argInt("fav", 0) ? 1 : 0;
+  cod[id] = nc; codIdx[id] = 0;
+  saveDev(); saveCod();
   String o = "{\"ok\":true,\"id\":"; o += id; o += '}';
   sendJson(200, o);
 }
@@ -647,6 +893,7 @@ static void hDevDel() {
   int id = argInt("id", -1);
   if (id < 0 || id >= MAX_DEV) { sendErr("Enheten finns inte."); return; }
   dev[id].used = 0;
+  memset(&cod[id], 0, sizeof(Codes)); saveCod();
   for (int i = 0; i < MAX_USER; i++) users[i].devs &= ~(1UL << id);      // en ny enhet på samma plats ärver inga rättigheter
   for (int i = 0; i < MAX_SCH; i++) if (sch[i].used && sch[i].dev == id) sch[i].used = 0;
   for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && rule[i].dev == id) { rule[i].used = 0; revertAt[i] = 0; }
@@ -658,6 +905,13 @@ static void hDevPair() {
   int id = argInt("id", -1);
   if (id < 0 || id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
   bool on = argInt("on", 1) != 0;
+  if (dev[id].proto == PROTO_BILT) {
+    uint32_t c = biltPick(id, on);
+    if (!c) { sendErr("Enheten saknar inspelad kod."); return; }
+    dev[id].on = on;
+    queueTx(c, 0, 3, 0, PAIR_BURSTS);
+    sendOk(); return;
+  }
   dev[id].on = on;
   queueTx(dev[id].code, dev[id].unit, on ? 1 : 0, 0, PAIR_BURSTS);
   sendOk();
@@ -686,11 +940,20 @@ static void hInpSave() {
   int id = argInt("id", -1);
   uint32_t code = strtoul(server.arg("code").c_str(), nullptr, 10);
   if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
-  if (code < 1 || code > 0x3FFFFFF) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
+  bool bilt = argInt("proto", 0) == PROTO_BILT;
+  int unit = argInt("unit", 0);
+  if (bilt) {
+    if (code > 0xFFFF || !(unit == 12 || unit == 5 || unit == 14 || unit == 7 || unit == BILT_ALL)) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
+  } else if (code < 1 || code > 0x3FFFFFF) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
   if (id < 0) { for (int i = 0; i < MAX_INP; i++) if (!inp[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sändare."); return; } inpLast[id] = 0; }
   else if (id >= MAX_INP || !inp[id].used) { sendErr("Sändaren finns inte."); return; }
+  for (int i = 0; i < MAX_INP; i++)                      // På och Av på samma knapp är en och samma sändare
+    if (i != id && inp[i].used && inp[i].proto == (bilt ? PROTO_BILT : PROTO_NEXA) && inp[i].code == code && inp[i].unit == unit) {
+      sendErr("Knappen finns redan som sändare. På och Av hör till samma sändare: välj Slår på eller Slår av i regeln."); return;
+    }
   Input &x = inp[id];
-  x.used = 1; setName(x.name, sizeof(x.name), server.arg("name")); x.code = code; x.unit = constrain(argInt("unit", 0), 0, 15);
+  x.used = 1; setName(x.name, sizeof(x.name), server.arg("name")); x.code = code; x.unit = constrain(unit, 0, 15);
+  x.proto = bilt ? PROTO_BILT : PROTO_NEXA;
   saveInp(); sendOk();
 }
 static void hInpDel() {
@@ -723,7 +986,57 @@ static void hRuleDel() {
 }
 static void hRx() {
   if (need(true) < 0) return;
-  String o = "{\"seq\":"; o += rxSeq; o += ",\"code\":"; o += rxLastCode; o += ",\"unit\":"; o += rxLastUnit; o += ",\"on\":"; o += rxLastOn; o += '}';
+  String o = "{\"seq\":"; o += rxSeq; o += ",\"code\":"; o += rxLastCode; o += ",\"unit\":"; o += rxLastUnit; o += ",\"on\":"; o += rxLastOn;
+  o += ",\"bseq\":"; o += bSeq; o += ",\"b\":[";              // Biltema: de senaste koderna, äldst först
+  uint32_t n = bSeq < BLOG ? bSeq : BLOG;
+  for (uint32_t k = 0; k < n; k++) { if (k) o += ','; o += bLog[(bSeq - n + k) % BLOG]; }
+  o += "]}";
+  sendJson(200, o);
+}
+static int radioRssi() { uint8_t rs = ccStatus(0x34); return (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74; }
+// Råinspelning. POST startar: mäter grundnivån och väntar sedan på att signalstyrkan stiger 15 dB.
+static void hCapStart() {
+  if (need(true) < 0) return;
+  if (!radioOk) { sendErr("Radiomodulen svarar inte."); return; }
+  long sum = 0; for (int i = 0; i < 8; i++) { sum += radioRssi(); delay(2); }
+  capBase = (int)(sum / 8); capMax = capBase; capN = 0; capAt = millis(); capState = 1;
+  sendOk();
+}
+static void handleCap() {
+  static uint32_t last = 0;
+  if (capState != 1) return;
+  uint32_t now = millis();
+  if (now - last < 3) return;
+  last = now;
+  int r = radioRssi();
+  if (r > capMax) capMax = r;
+  if (r >= capBase + 15) { capN = 0; capState = 2; }
+  else if (now - capAt > 20000) capState = 4;
+}
+static void hCap() {
+  if (need(true) < 0) return;
+  uint8_t st = capState;
+  String o; o.reserve(2600);
+  o += "{\"state\":"; o += st; o += ",\"base\":"; o += capBase; o += ",\"max\":"; o += capMax;
+  o += ",\"high\":"; o += (int)capFirstHigh; o += ",\"d\":[";
+  if (st == 3) for (int i = 0; i < CAP_N; i++) { if (i) o += ','; o += capBuf[i]; }
+  o += "]}";
+  sendJson(200, o);
+}
+// Felsökning: radions läge och vad som kommer in på GDO2
+static void hRadio() {
+  if (need(true) < 0) return;
+  uint8_t ver = 0, st = 0xFF, rs = 0;
+  if (radioOk) { ver = ccStatus(0x31); st = ccState(); rs = ccStatus(0x34); }   // VERSION, MARCSTATE, RSSI
+  int dbm = (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74;
+  String o = "{\"ok\":"; o += radioOk ? "true" : "false";
+  o += ",\"ver\":"; o += ver; o += ",\"state\":"; o += st; o += ",\"rssi\":"; o += dbm;
+  o += ",\"pin\":"; o += (int)gpio_get_level((gpio_num_t)PIN_GDO2);
+  o += ",\"eps\":"; o += dbgEps; o += ",\"edges\":"; o += (uint32_t)dbgEdges;
+  o += ",\"ns\":"; o += (uint32_t)dbgNexaSync; o += ",\"nf\":"; o += (uint32_t)dbgNexaFrames;
+  o += ",\"bs\":"; o += (uint32_t)dbgBiltSync; o += ",\"bf\":"; o += (uint32_t)dbgBiltFrames;
+  o += ",\"rxSeq\":"; o += rxSeq; o += ",\"bseq\":"; o += bSeq;
+  o += ",\"rmt\":"; o += rmtOk ? "true" : "false"; o += ",\"txSeq\":"; o += txSeq; o += '}';
   sendJson(200, o);
 }
 static void hSettings() {
@@ -881,6 +1194,9 @@ static void webInit() {
   server.on("/", HTTP_GET, hRoot);
   server.on("/api/state", HTTP_GET, hState);
   server.on("/api/rx", HTTP_GET, hRx);
+  server.on("/api/radio", HTTP_GET, hRadio);
+  server.on("/api/cap", HTTP_GET, hCap);
+  server.on("/api/cap", HTTP_POST, hCapStart);
   server.on("/api/scan", HTTP_GET, hScan);
   server.on("/api/setup", HTTP_POST, hSetup);
   server.on("/api/login", HTTP_POST, hLogin);
@@ -964,7 +1280,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_LED_TX, OUTPUT); pinMode(PIN_LED_RX, OUTPUT);
   pinMode(PIN_GDO0, OUTPUT); digitalWrite(PIN_GDO0, LOW);
-  pinMode(PIN_GDO2, INPUT);
+  pinMode(PIN_GDO2, INPUT_PULLDOWN);                     // CC1101 driver pinnen; pull-down om ledningen saknas
 #if PIN_BOOT >= 0
   if (PIN_BOOT != PIN_MISO) pinMode(PIN_BOOT, INPUT_PULLUP);
 #endif
@@ -988,11 +1304,16 @@ void loop() {
   if (apMode) dns.processNextRequest();
   pollBoot();
   handleRx();
+  handleCap();
   processTx();
   handleSchedules();
   handleReverts();
   handleLeds();
   uint32_t now = millis();
+  static uint32_t rxChk = 0;                             // radion ska alltid stå i mottagning när den inte sänder
+  if (radioOk && now - rxChk >= 2000) { rxChk = now; if (ccState() != CC_ST_RX) ccGoto(CC_SRX); }
+  static uint32_t epsAt = 0, epsLast = 0;
+  if (now - epsAt >= 1000) { uint32_t e = dbgEdges; dbgEps = (uint32_t)((uint64_t)(e - epsLast) * 1000 / (now - epsAt)); epsLast = e; epsAt = now; }
   if (devDirty && now - devDirtyAt > 30000) saveDev();                            // spara lägen först när det varit lugnt en stund
   if (rebootAt && (int32_t)(now - rebootAt) >= 0) { if (devDirty) saveDev(); ESP.restart(); }
   // Reserv-AP efter misslyckad anslutning: försök med det sparade nätverket igen efter fem minuter
