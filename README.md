@@ -1,7 +1,7 @@
 # 433 Gateway
 
 > [!WARNING]
-> **Under uppbyggnad och inte testad ännu.**
+> **Under uppbyggnad**
 > Firmwaren är inte kompilerad mot ESP32-kärnan och inte körd på riktig hårdvara. Logiken är bara provad i simulering på dator. Räkna med kompileringsfel, buggar och att radioinställningarna behöver trimmas. Använd den inte till något du är beroende av.
 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
