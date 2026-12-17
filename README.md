@@ -97,7 +97,7 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
-5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,32 MB), och det behövs två app-partitioner för uppdatering via WiFi.
+5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,32 MB), och det behövs två app-partitioner för uppdatering via WiFi.
 6. Ladda upp.
 
 Inga bibliotek behövs utöver ESP32-kärnan.
