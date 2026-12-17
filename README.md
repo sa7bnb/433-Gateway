@@ -8,19 +8,9 @@
 
 Två system stöds: **Nexa självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**.
 
-Gatewayen är utvecklad med den här utrustningen:
-
-| Produkt | Modellnummer | Användning under utvecklingen |
-|---|---|---|
-| Nexa fjärrkontroll | LYCT-705 | Signalerna är uppmätta med `rtl_433`. Inläsning som enhet och som sändare är provad |
-| Nexa stickproppsmottagare | MYCR-250 | Mottagaren för Nexa-protokollet |
-| Biltema fjärrströmbrytare | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
-
-Andra självlärande Nexa-produkter och kompatibla märken använder samma protokoll, men är inte provade.
-
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v0.1.3** (firmware), **v1.0** (kretskort)
+Aktuell version: **v0.1.2** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="docs/img/hem.png" width="230" alt="Startsidan med favoriter">
@@ -30,7 +20,7 @@ Aktuell version: **v0.1.3** (firmware), **v1.0** (kretskort)
 
 ## Dokumentation
 
-**[Systemdokumentation (PDF)](docs/433-Gateway-dokumentation.pdf)** förklarar med text och bilder hur systemet fungerar: hårdvaran, radioprotokollen, firmwarens uppbyggnad, portalen sida för sida, felsökning och underhåll.
+**[Systemdokumentation (PDF, 18 sidor)](docs/433-Gateway-dokumentation.pdf)** förklarar med text och bilder hur systemet fungerar: hårdvaran, radioprotokollen, firmwarens uppbyggnad, portalen sida för sida, felsökning och underhåll.
 
 Den här sidan är den korta versionen: vad som behövs för att bygga, flasha och komma igång.
 
@@ -240,7 +230,6 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 
 | Version | Datum | Ändringar |
 |---|---|---|
-| v0.1.3 | 2026-12-17 | Modellnumren på utrustningen som gatewayen är utvecklad med står i koden, portalen och dokumentationen |
 | v0.1.2 | 2026-12-17 | Biltema: 25 färdiga koder som delas ut i tur och ordning. Gatewayen minns utdelade koder och vägrar spara en kod som en annan enhet har |
 | v0.1.1 | 2026-12-17 | Biltema: nya koder får alltid ett fjärr-ID som börjar på 3 (protokollets variant 1). Varning för enheter med ID från variant 2 |
 | v0.1 | 2026-12-16 | Första versionen |
