@@ -45,8 +45,6 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 |---|---|
 | `433-Gateway/433-Gateway.ino` | Firmwaren (Arduino-sketch) |
 | `433-Gateway/web_ui.h` | Webbgränssnittet, genererat från filerna i `web` |
-| `web/app.html`, `web/setup.html` | Källfilerna till webbgränssnittet |
-| `build_web_ui.py` | Bygger `web_ui.h` från källfilerna |
 | `Schematic_433-Gateway-v1.0.png` | Kopplingsschema |
 | `433-Gateway.png` | Bild på kretskortet |
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
