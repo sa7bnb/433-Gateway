@@ -53,9 +53,6 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 | Sökväg | Innehåll |
 |---|---|
 | `433-Gateway/433-Gateway.ino` | Firmwaren (Arduino-sketch) |
-| `433-Gateway/web_ui.h` | Webbgränssnittet, genererat från filerna i `web` |
-| `web/app.html`, `web/setup.html` | Källfilerna till webbgränssnittet |
-| `build_web_ui.py` | Bygger `web_ui.h` från källfilerna |
 | `img/schema.png` | Kopplingsschema |
 | `img/pcb.png` | Bild på kretskortet |
 | `img/` | Övriga bilder är skärmbilder från portalen |
