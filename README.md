@@ -2,31 +2,40 @@
 
 > [!WARNING]
 > **Under uppbyggnad.**
-> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Räkna med buggar. Använd den inte till något du är beroende av.
-
+> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
 Två system stöds: **Nexa självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**.
 
+Gatewayen är utvecklad med den här utrustningen:
+
+| Produkt | Modellnummer | Användning under utvecklingen |
+|---|---|---|
+| Nexa fjärrkontroll | LYCT-705 | Signalerna är uppmätta med `rtl_433`. Inläsning som enhet och som sändare är provad |
+| Nexa stickproppsmottagare | MYCR-250 | Mottagaren för Nexa-protokollet |
+| Biltema fjärrströmbrytare | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
+
+Andra självlärande Nexa-produkter och kompatibla märken använder samma protokoll, men är inte provade.
+
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v0.1.2** (firmware), **v1.0** (kretskort)
+Aktuell version: **v1.0** (firmware), **v1.0** (kretskort)
 
 <p>
-  <img src="docs/img/hem.png" width="230" alt="Startsidan med favoriter">
-  <img src="docs/img/enheter.png" width="230" alt="Enheter">
-  <img src="docs/img/automationer.png" width="230" alt="Automationer">
+  <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
+  <img src="img/enheter.png" width="230" alt="Enheter">
+  <img src="img/automationer.png" width="230" alt="Automationer">
 </p>
 
 ## Dokumentation
 
-**[Systemdokumentation (PDF, 18 sidor)](docs/433-Gateway-dokumentation.pdf)** förklarar med text och bilder hur systemet fungerar: hårdvaran, radioprotokollen, firmwarens uppbyggnad, portalen sida för sida, felsökning och underhåll.
+**[Systemdokumentation (PDF)](433-Gateway-dokumentation.pdf)** förklarar med text och bilder hur systemet fungerar: hårdvaran, radioprotokollen, firmwarens uppbyggnad, portalen sida för sida, felsökning och underhåll.
 
 Den här sidan är den korta versionen: vad som behövs för att bygga, flasha och komma igång.
 
 ## Innehåll
 
-- [Funktioner](#funktioner-i-v01)
+- [Funktioner](#funktioner-i-v10)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
 - [Första start](#första-start)
@@ -37,7 +46,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - [Versionshantering](#versionshantering)
 - [Kända begränsningar](#kända-begränsningar)
 
-![433 Gateway, kretskort v1.0](433-Gateway.png)
+![433 Gateway, kretskort v1.0](img/pcb.png)
 
 ## Innehåll i repot
 
@@ -45,13 +54,15 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 |---|---|
 | `433-Gateway/433-Gateway.ino` | Firmwaren (Arduino-sketch) |
 | `433-Gateway/web_ui.h` | Webbgränssnittet, genererat från filerna i `web` |
-| `Schematic_433-Gateway-v1.0.png` | Kopplingsschema |
-| `433-Gateway.png` | Bild på kretskortet |
+| `web/app.html`, `web/setup.html` | Källfilerna till webbgränssnittet |
+| `build_web_ui.py` | Bygger `web_ui.h` från källfilerna |
+| `img/schema.png` | Kopplingsschema |
+| `img/pcb.png` | Bild på kretskortet |
+| `img/` | Övriga bilder är skärmbilder från portalen |
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
-| `docs/433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
-| `docs/img/` | Skärmbilder från portalen |
+| `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v0.1
+## Funktioner i v1.0
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -83,7 +94,7 @@ Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler.
 
 ### Kopplingsschema
 
-![Kopplingsschema v1.0](Schematic_433-Gateway-v1.0.png)
+![Kopplingsschema v1.0](img/schema.png)
 
 På kretskortet v1.0 är XIAO-modulen ytmonterad och CC1101-modulen sitter i ett 2×4-stiftsblock med antennkontakten utanför kortkanten.
 
@@ -137,7 +148,7 @@ Inga bibliotek behövs utöver ESP32-kärnan.
 4. Gatewayen startar om och ansluter. Öppna `http://433-gateway.local` eller gatewayens IP-adress.
 5. Logga in med användarnamnet `admin` och lösenordet du valde.
 
-<img src="docs/img/setup.png" width="230" alt="Inställningssidan i åtkomstpunktsläge">
+<img src="img/setup.png" width="230" alt="Inställningssidan i åtkomstpunktsläge">
 
 Om gatewayen inte kommer in på nätverket inom 45 sekunder startar den åtkomstpunkten igen. Är den redan inställd krävs gatewayens lösenord för att byta nätverk, och den försöker med det sparade nätverket på nytt efter fem minuter.
 
@@ -175,13 +186,13 @@ Koderna går också att skriva in för hand, till exempel om du har mätt upp de
 
 Radiodelen, uppmätt på en fjärrkontroll: OOK, T ungefär 372 µs, 24 bitar per paket. Synk är T hög och 6T låg. Bit 1 är T hög och 3T låg, bit 0 är 3T hög och T låg. Varje paket sänds 12 gånger.
 
-Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1).
+Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1). Uträkningen ligger i `web/app.html` (`biltEnc` och `biltDec`) och stämmer med alla 24 koder som mättes upp på fjärrkontrollen.
 
 GT-9000 finns i två varianter med olika tabeller. Enligt pilights `quigg_gt9000.c` avgör fjärr-ID:ts första hexadecimala siffra vilken som gäller: 0, 4, 8 och C är variant 2, alla andra variant 1. Biltemas fjärrkontroll är variant 1 (uppmätt ID 3C12), och gatewayen räknar bara enligt variant 1. Portalens uträkning ger samma koder som pilight för alla fjärr-ID i variant 1. Om Biltemas mottagare skiljer på varianterna på samma sätt är inte provat, så nya koder får för säkerhets skull samma första siffra som den riktiga fjärren.
 
 ### Scheman
 
-Under **Scheman** väljer du enhet, händelse (tänd, släck eller dimra), tidpunkt och veckodagar. Tidpunkten kan vara ett klockslag eller soluppgång och solnedgång med upp till tre timmars förskjutning. Soltiderna räknas ut från latitud och longitud under Inställningar.
+Under **Scheman** väljer du enhet, händelse (tänd, släck eller dimra), tidpunkt och veckodagar. Tidpunkten kan vara ett klockslag eller soluppgång och solnedgång med upp till tre timmars förskjutning. Hamnar tiden efter midnatt körs schemat nästa dygn. Soltiderna räknas ut från latitud och longitud under Inställningar.
 
 ### Automationer
 
@@ -228,9 +239,7 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 
 | Version | Datum | Ändringar |
 |---|---|---|
-| v0.1.2 | 2026-12-17 | Biltema: 25 färdiga koder som delas ut i tur och ordning. Gatewayen minns utdelade koder och vägrar spara en kod som en annan enhet har |
-| v0.1.1 | 2026-12-17 | Biltema: nya koder får alltid ett fjärr-ID som börjar på 3 (protokollets variant 1). Varning för enheter med ID från variant 2 |
-| v0.1 | 2026-12-16 | Första versionen |
+| v1.0 | 2026-12-17 | Första utgåvan |
 
 ## Ändra webbgränssnittet
 
