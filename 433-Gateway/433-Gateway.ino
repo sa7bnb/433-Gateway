@@ -5,23 +5,21 @@
   uppdatering via WiFi.
 
   Versionshistorik
-    v0.1.2 2026-12-17 Biltema: 25 färdiga koder (fjärr-ID) som delas ut i tur och ordning när
-                      en ny enhet läggs upp. Gatewayen minns vilka som har delats ut, och en
-                      kod som redan används av en annan enhet går inte att spara.
-    v0.1.1 2026-12-17 Biltema: nya koder som portalen räknar fram får alltid ett fjärr-ID som
-                      börjar på 3, som Biltemas egen fjärrkontroll. Tidigare kunde ID:t börja
-                      på 0, 4, 8 eller C, som hör till protokollets andra variant med andra
-                      tabeller. Portalen varnar för enheter som har ett sådant ID.
-    v0.1  2026-12-16  Första versionen: Nexa självlärande och Biltema 35-0136, sändning och
-                      mottagning, parning, AP-setup, användare med enhetsbehörighet, scheman
-                      med soltider, automationer, uppdatering via WiFi, felsökning av radion,
-                      fabriksåterställning med BOOT.
+    v1.0  2026-12-17  Första utgåvan: Nexa självlärande och Biltema 35-0136, sändning och
+                      mottagning, parning, 25 färdiga Biltema-koder, AP-setup, användare med
+                      enhetsbehörighet, scheman med soltider, automationer, uppdatering via
+                      WiFi, felsökning av radion, fabriksåterställning med BOOT.
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
     KlikAanKlikUit, Intertechno, HomeEasy).
     Biltema fjärrströmbrytare 35-0136 (protokollet GT-9000). Portalen räknar fram en ny
     kod till varje enhet, eller spelar in en riktig fjärrkontrolls koder (se BILT_T).
+
+  Utvecklad med:
+    Nexa fjärrkontroll LYCT-705 (signalerna uppmätta med rtl_433)
+    Nexa stickproppsmottagare MYCR-250
+    Biltema fjärrströmbrytare 35-0136, fjärrkontroll och mottagare
 
   Kort:      Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 (Arduino-ESP32 core 3.x)
   Radio:     CC1101-modul, 433,92 MHz, asynkron OOK
@@ -60,7 +58,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "0.1.2"
+#define FW_VERSION "1.0"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -180,7 +178,7 @@ static bool     otaAuth = false, otaStarted = false, otaTagOk = false, otaVerDon
 static uint8_t  otaMatch = 0, otaVerLen = 0;
 static char     otaVer[16], prevFw[16];
 
-#define TXQ 16
+#define TXQ 64                             // fler platser än enheter, så att "Släck allt" får plats
 static TxCmd   txq[TXQ]; static uint8_t txHead = 0, txTail = 0;
 
 // Delas med avbrottsrutinen
@@ -615,12 +613,12 @@ static void handleReverts() {
     applyAct(x.dev, x.act == 0 ? 1 : x.act == 3 ? 3 : 0, x.lvl);
   }
 }
+static int schLastMin = -1;                              // minuten som scheman senast kördes för
 static void handleSchedules() {
-  static int lastMin = -1;
   struct tm t; if (!localNow(t)) return;
   int m = t.tm_hour * 60 + t.tm_min;
-  if (m == lastMin) return;
-  lastMin = m;
+  if (m == schLastMin) return;
+  schLastMin = m;
   updateSun(t);
   int wd = (t.tm_wday + 6) % 7;                          // måndag = 0
   for (int i = 0; i < MAX_SCH; i++) {
@@ -628,7 +626,7 @@ static void handleSchedules() {
     if (!s.used || !s.en || !((s.days >> wd) & 1)) continue;
     int at;
     if (s.mode == 0) at = s.h * 60 + s.m;
-    else { int b = s.mode == 1 ? sunRise : sunSet; if (b < 0) continue; at = b + s.off; }
+    else { int b = s.mode == 1 ? sunRise : sunSet; if (b < 0) continue; at = ((b + s.off) % 1440 + 1440) % 1440; }   // över midnatt: nästa dygn
     if (at == m) applyAct(s.dev, s.act, s.lvl);
   }
 }

@@ -8,6 +8,9 @@ static const char APP_HTML[] PROGMEM = R"NGW(<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>433 Gateway</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2314211E'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='25' fill='%23E7ECEA'%3E433%3C/text%3E%3C/svg%3E">
+<meta name="theme-color" content="#E7ECEA" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#0F1614" media="(prefers-color-scheme:dark)">
 <script>try{var th=localStorage.getItem("ngw-theme");if(th)document.documentElement.dataset.theme=th}catch(e){}</script>
 <style>
 :root{--bg:#E7ECEA;--paper:#FBFCFB;--ink:#14211E;--mute:#5C6B66;--line:#CBD5D1;--lamp:#F5B82E;--glow:#FFF1CC;--rx:#1F9D61;--tx:#D6453B;--press:#DCE3E0;--r:14px}
@@ -105,6 +108,7 @@ nav button{flex:1;border:0;background:none;color:var(--mute);font-size:11px;font
 nav button.cur{color:var(--ink)}
 nav button.cur svg{stroke-width:2.3}
 #toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:12px;font-size:14.5px;z-index:9;max-width:90vw}
+#net{position:fixed;left:0;right:0;top:0;z-index:20;background:var(--tx);color:#fff;text-align:center;font-size:14.5px;font-weight:600;padding:9px 14px}
 #login{min-height:100vh;display:grid;place-items:center;padding:20px}
 #login form{width:min(340px,100%)}
 #login .mark{font-size:24px;margin-bottom:22px}
@@ -151,18 +155,24 @@ main{padding:4px 28px 40px}
 </nav>
 </div>
 <dialog id="dlg"><form method="dialog" id="df"></form></dialog>
-<div id="toast" hidden></div>
+<div id="toast" hidden role="status" aria-live="polite"></div>
+<div id="net" hidden role="alert">Ingen kontakt med gatewayen. Försöker igen.</div>
 <script>
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PEN='<svg viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></svg>';
 const DAYS=['mån','tis','ons','tors','fre','lör','sön'];
 const TZ=[['CET-1CEST,M3.5.0,M10.5.0/3','Sverige, Norge, Danmark'],['EET-2EEST,M3.5.0/3,M10.5.0/4','Finland'],['GMT0BST,M3.5.0/1,M10.5.0','Storbritannien'],['UTC0','UTC']];
-let S=null,view=location.hash.slice(1)||'home',seq={tx:-1,rx:-1},tT;
+let S=null,view=location.hash.slice(1)||'home',seq={tx:-1,rx:-1},tT,miss=0;
 const dlg=$('#dlg'),df=$('#df');
 
+// Två missade anrop i rad visar en rad överst om att gatewayen inte svarar. Ett lyckat anrop tar bort den.
+function net(ok){miss=ok?0:miss+1;$('#net').hidden=miss<2}
 async function api(p,d){
-const r=await fetch(p,d?{method:'POST',body:new URLSearchParams(d)}:{});
+let r;
+try{r=await fetch(p,d?{method:'POST',body:new URLSearchParams(d)}:{})}
+catch(e){net(false);if(d)toast('Ingen kontakt med gatewayen. Försök igen.');throw e}
+net(true);
 if(r.status==401){showLogin();throw new Error('401')}
 return r.json();
 }
@@ -180,7 +190,7 @@ const hm=m=>{m=((m%1440)+1440)%1440;return String(m/60|0).padStart(2,'0')+':'+St
 const toMin=s=>{const p=s.split(':');return p[0]*60+ +p[1]};
 const dev=id=>S.dev.find(d=>d.id==id),inp=id=>S.inp.find(d=>d.id==id);
 function daysTxt(d){if(d==127)return'varje dag';if(d==31)return'vardagar';if(d==96)return'helger';return DAYS.filter((_,i)=>d>>i&1).join(', ')||'ingen dag vald'}
-function schMin(s){if(s.mode==0)return s.h*60+s.m;const b=s.mode==1?S.sun.rise:S.sun.set;return b?toMin(b)+s.off:-1}
+function schMin(s){if(s.mode==0)return s.h*60+s.m;const b=s.mode==1?S.sun.rise:S.sun.set;return b?((toMin(b)+s.off)%1440+1440)%1440:-1}   // över midnatt: nästa dygn
 function schWhen(s){if(s.mode==0)return hm(s.h*60+s.m);return(s.mode==1?'Soluppgång':'Solnedgång')+(s.off?(s.off>0?' + ':' − ')+Math.abs(s.off)+' min':'')}
 const actTxt=(a,l)=>a==0?'släcks':a==1?'tänds':a==2?'dimras till '+pct(l)+' %':'växlar';
 
@@ -202,7 +212,7 @@ return `<div class="row ${d.on?'on':''}" data-id="${d.id}">
 ${full?`<button class="ic star ${d.fav?'is':''}" data-a="fav" aria-label="Visa på Hem" aria-pressed="${!!d.fav}">★</button>`:'<span class="lamp"></span>'}
 ${full?`<button class="nm" data-a="edit" aria-label="Ändra ${esc(d.name)}"><b>${esc(d.name)}</b><small>${d.proto?'Biltema':(d.type?'Dimmer':'Brytare')+', kanal '+(d.unit+1)}${PEN}</small></button>`:`<div class="nm"><b>${esc(d.name)}</b><small>${d.on?(d.type?'På, '+pct(d.level)+' %':'På'):'Av'}</small></div>`}
 <div class="rk"><button data-a="on" class="a ${d.on?'sel':''}">På</button><button data-a="off" class="${d.on?'':'sel'}">Av</button></div>
-${d.type&&!full?`<input type="range" min="0" max="15" value="${d.level}" data-a="dim" aria-label="Ljusstyrka ${esc(d.name)}">`:''}
+${d.type?`<input type="range" min="0" max="15" value="${d.level}" data-a="dim" aria-label="Ljusstyrka ${esc(d.name)}">`:''}
 </div>`;
 }
 function upcoming(){
@@ -235,7 +245,8 @@ ${S.dev.length?`<div class="${S.admin?'list':'grid'}">${S.dev.map(d=>devRow(d,S.
 ${S.admin?'<div class="bar"><button class="btn" data-a="newdev">Lägg till enhet</button></div>':''}`;
 },
 sch(){
-const r=S.sch.map(s=>{const d=dev(s.dev);return `<div class="row" data-id="${s.id}">
+const tm=s=>{const m=schMin(s);return m<0?1e4:m};
+const r=[...S.sch].sort((a,b)=>tm(a)-tm(b)||a.id-b.id).map(s=>{const d=dev(s.dev);return `<div class="row" data-id="${s.id}">
 <input type="checkbox" class="sw" data-a="schen" ${s.en?'checked':''} aria-label="Aktivt">
 <div class="nm"><b>${schWhen(s)}${s.mode&&schMin(s)>=0?' ('+hm(schMin(s))+')':''}</b><small>${d?esc(d.name):'?'} ${actTxt(s.act,s.lvl)}, ${daysTxt(s.days)}</small></div>
 <button class="ic" data-a="schedit" aria-label="Ändra schema">${PEN}</button></div>`}).join('');
@@ -266,7 +277,7 @@ const pw=`<div class="box"><label for="po">Nuvarande lösenord</label><input id=
 const th=document.documentElement.dataset.theme||'',look=`<h2>Utseende</h2><div class="box"><label for="sth" style="margin-top:0">Färgläge i den här webbläsaren</label><select id="sth" data-a="theme">${opts([['','Följ enhetens inställning'],['light','Ljust'],['dark','Mörkt']],th)}</select></div>`;
 if(!S.admin)return `<h1>Konto</h1><p>Inloggad som ${esc(S.user)}. Du kan tända och släcka de enheter som administratören har gett dig.</p>${look}<h2>Byt lösenord</h2>${pw}<div class="bar"><button class="btn q" data-a="logout">Logga ut</button></div>`;
 return `<h1>Inställningar</h1>
-<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd></dl></div>
+<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd><dt>Utvecklad med</dt><dd>Nexa LYCT-705 och MYCR-250, Biltema 35-0136</dd></dl></div>
 ${look}
 <h2>Användare</h2>
 <p class="hint">Användare kan tända, släcka och dimra enheter, men inte ändra något. Du är inloggad som ${esc(S.user)}.</p>
@@ -300,14 +311,20 @@ $$('#nav button').forEach(b=>{const c=b.dataset.v==view;b.classList.toggle('cur'
 }
 
 /* ---- dialogs ---- */
-function openDlg(title,body,onSave,onDel,after){
+function openDlg(title,body,onSave,onDel,after,delMsg){
+let busy=false;
 df.innerHTML=`<h3>${title}</h3>${body}<div class="dfoot">${onDel?'<button type="button" class="lnk sp" data-x="del" style="color:var(--tx)">Ta bort</button>':'<span class="sp"></span>'}<button type="button" class="btn q" data-x="no">Avbryt</button><button type="button" class="btn" data-x="ok">Spara</button></div>`;
 df.onclick=async e=>{
-const x=e.target.dataset.x;if(!x)return;
+const x=e.target.dataset.x;if(!x||busy)return;
 if(x=='no')return dlg.close();
 let r;
-if(x=='del'){if(!confirm('Ta bort?'))return;await onDel()}
-else{if(!df.reportValidity())return;r=await onSave();if(r&&r.ok===false)return toast(r.err||'Det gick inte att spara.')}
+if(x=='del'&&!confirm(delMsg||'Ta bort?'))return;
+if(x=='ok'&&!df.reportValidity())return;
+busy=true;                                             // ett andra tryck medan gatewayen svarar ska inte spara en gång till
+try{
+if(x=='del')await onDel();
+else{r=await onSave();if(r&&r.ok===false)return toast(r.err||'Det gick inte att spara.')}
+}finally{busy=false}
 dlg.close();await load(true);if(after&&r&&x=='ok')after(r);
 };
 dlg.showModal();
@@ -426,7 +443,7 @@ ${n?'':'<p class="hint" style="margin:8px 0 0"><button type="button" class="lnk"
 <label class="chk" style="margin-top:16px"><input type="checkbox" id="ffav" ${d.fav?'checked':''}> Visa på Hem</label>`,
 ()=>{if(recStop)recStop();return api('/api/dev/save',{id:d.id,name:val('fname'),proto:val('fproto'),type:val('ftype'),code:val('fcode'),unit:val('funit'),con:val('fcon'),coff:val('fcoff'),fav:$('#ffav',df).checked?1:0})},
 n?null:()=>api('/api/dev/del',{id:d.id}),
-n?r=>{const x=dev(r.id);if(x)pairDlg(x)}:null);
+n?r=>{const x=dev(r.id);if(x)pairDlg(x)}:null,n?'':`Ta bort ${d.name}? Scheman och regler för enheten tas också bort.`);
 const fc=$('#fcon',df),fo=$('#fcoff',df),st=$('#rst',df);
 const gen=()=>{
 if(recStop)recStop();
@@ -526,7 +543,7 @@ openDlg(n?'Ny sändare':'Ändra sändare',`
 ${codeBox(d.code,d.unit,d.proto,!n)}<button type="button" class="lnk" id="blearn">Lyssna</button></div>
 <p class="hint" style="margin:8px 0 0">En sändare är en knapp med både På och Av. Lägg upp den en gång och välj Slår på eller Slår av i regeln. Fungerar med Nexa och med Biltemas fjärrkontroll 35-0136.</p>`,
 ()=>+val('fhas')?api('/api/inp/save',{id:d.id,name:val('fname'),proto:val('fsys'),code:val('fcode'),unit:val('funit')}):{ok:false,err:'Tryck på Lyssna och använd sändaren först.'},
-n?null:()=>api('/api/inp/del',{id:d.id}));
+n?null:()=>api('/api/inp/del',{id:d.id}),null,n?'':`Ta bort sändaren ${d.name}? Reglerna som använder den tas också bort.`);
 $('#blearn',df).onclick=()=>learn(true);
 if(n)learn(true);
 }
@@ -544,7 +561,7 @@ ${lvlField(s.lvl,s.act==2)}
 <label>Dagar</label><div class="days">${DAYS.map((d,i)=>`<label><input type="checkbox" value="${i}" ${s.days>>i&1?'checked':''}><span>${d}</span></label>`).join('')}</div>`,
 ()=>{const t=toMin(val('ftime')||'0:0');let days=0;$$('.days input',df).forEach(c=>{if(c.checked)days|=1<<c.value});
 return api('/api/sch/save',{id:s.id,dev:val('fdev'),en:s.en,days,mode:val('fmode'),h:t/60|0,m:t%60,off:val('foff')||0,act:val('fact'),lvl:val('flvl')})},
-n?null:()=>api('/api/sch/del',{id:s.id}));
+n?null:()=>api('/api/sch/del',{id:s.id}),null,'Ta bort schemat?');
 const sync=()=>{const m=val('fmode')!=0;$('#wt',df).hidden=m;$('#wo',df).hidden=!m;$('#ftime',df).required=!m;$('#lvlw',df).hidden=val('fact')!=2};
 $('#fmode',df).onchange=$('#fact',df).onchange=sync;sync();
 }
@@ -560,7 +577,7 @@ ${lvlField(x.lvl,x.act==2)}
 <label for="frev">Återställ efter antal minuter (0 = aldrig)</label><input id="frev" type="number" min="0" max="720" value="${x.revert}">
 <p class="hint" style="margin:8px 0 0">Återställning passar rörelsevakter: lampan tänds vid rörelse och släcks igen efter den tid du väljer.</p>`,
 ()=>api('/api/rule/save',{id:x.id,en:x.en,inp:val('finp'),ev:val('fev'),cond:val('fcond'),dev:val('fdev'),act:val('fact'),lvl:val('flvl'),revert:val('frev')||0}),
-n?null:()=>api('/api/rule/del',{id:x.id}));
+n?null:()=>api('/api/rule/del',{id:x.id}),null,'Ta bort regeln?');
 $('#fact',df).onchange=()=>$('#lvlw',df).hidden=val('fact')!=2;
 }
 
@@ -574,7 +591,7 @@ openDlg(n?'Ny användare':'Ändra användare',`
 ${S.dev.length?S.dev.map(d=>`<label class="chk" style="margin:9px 0"><input type="checkbox" class="fd" value="${d.id}" ${u.devs>>>d.id&1?'checked':''}> ${esc(d.name)}</label>`).join(''):'<p class="hint">Det finns inga enheter ännu.</p>'}</div>
 <p class="hint" style="margin:10px 0 0">Användaren kan tända, släcka och dimra sina enheter och byta sitt eget lösenord.</p>`,
 ()=>{let m=0;$$('.fd',df).forEach(c=>{if(c.checked)m+=2**c.value});return api('/api/user/save',{id:u.id,name:val('fname'),pw:val('fpw'),all:$('#fall',df).checked?1:0,devs:m})},
-n?null:()=>api('/api/user/del',{id:u.id}));
+n?null:()=>api('/api/user/del',{id:u.id}),null,n?'':`Ta bort användaren ${u.name}? Användaren loggas ut överallt.`);
 $('#fall',df).onchange=e=>$('#fdl',df).hidden=e.target.checked;
 }
 
@@ -659,6 +676,9 @@ static const char SETUP_HTML[] PROGMEM = R"NGW(<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>433 Gateway, anslut till WiFi</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2314211E'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='25' fill='%23E7ECEA'%3E433%3C/text%3E%3C/svg%3E">
+<meta name="theme-color" content="#E7ECEA" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#0F1614" media="(prefers-color-scheme:dark)">
 <style>
 :root{--bg:#E7ECEA;--paper:#FBFCFB;--ink:#14211E;--mute:#5C6B66;--line:#CBD5D1;--tx:#D6453B;--press:#DCE3E0}
 @media(prefers-color-scheme:dark){:root{--bg:#0F1614;--paper:#18221F;--ink:#E6EEEB;--mute:#93A39D;--line:#2B3934;--press:#24322D}}
