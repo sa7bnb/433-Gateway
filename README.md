@@ -1,15 +1,51 @@
 # 433 Gateway
 
 > [!WARNING]
-> **Under uppbyggnad**
+> **Under uppbyggnad.**
+> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Resten är bara provat i simulering på dator, och XIAO ESP32-C3 är inte provad alls. Räkna med buggar. Använd den inte till något du är beroende av.
 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
 Två system stöds: **Nexa självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**.
 
-Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på Nexa-fjärrkontroller och sensorer och låta dem styra andra enheter.
+Gatewayen är utvecklad med den här utrustningen:
 
-Aktuell version: **v0.1.2** (firmware), **v1.0** (kretskort)
+| Produkt | Modellnummer | Användning under utvecklingen |
+|---|---|---|
+| Nexa fjärrkontroll | LYCT-705 | Signalerna är uppmätta med `rtl_433`. Inläsning som enhet och som sändare är provad |
+| Nexa stickproppsmottagare | MYCR-250 | Mottagaren för Nexa-protokollet |
+| Biltema fjärrströmbrytare | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
+
+Andra självlärande Nexa-produkter och kompatibla märken använder samma protokoll, men är inte provade.
+
+Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
+
+Aktuell version: **v0.1.3** (firmware), **v1.0** (kretskort)
+
+<p>
+  <img src="docs/img/hem.png" width="230" alt="Startsidan med favoriter">
+  <img src="docs/img/enheter.png" width="230" alt="Enheter">
+  <img src="docs/img/automationer.png" width="230" alt="Automationer">
+</p>
+
+## Dokumentation
+
+**[Systemdokumentation (PDF)](docs/433-Gateway-dokumentation.pdf)** förklarar med text och bilder hur systemet fungerar: hårdvaran, radioprotokollen, firmwarens uppbyggnad, portalen sida för sida, felsökning och underhåll.
+
+Den här sidan är den korta versionen: vad som behövs för att bygga, flasha och komma igång.
+
+## Innehåll
+
+- [Funktioner](#funktioner-i-v01)
+- [Hårdvara](#hårdvara)
+- [Bygga och flasha](#bygga-och-flasha)
+- [Första start](#första-start)
+- [Använda portalen](#använda-portalen)
+- [Lysdioder](#lysdioder)
+- [Fabriksåterställning](#fabriksåterställning)
+- [Uppdatera firmware via WiFi](#uppdatera-firmware-via-wifi)
+- [Versionshantering](#versionshantering)
+- [Kända begränsningar](#kända-begränsningar)
 
 ![433 Gateway, kretskort v1.0](433-Gateway.png)
 
@@ -24,6 +60,8 @@ Aktuell version: **v0.1.2** (firmware), **v1.0** (kretskort)
 | `Schematic_433-Gateway-v1.0.png` | Kopplingsschema |
 | `433-Gateway.png` | Bild på kretskortet |
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
+| `docs/433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
+| `docs/img/` | Skärmbilder från portalen |
 
 ## Funktioner i v0.1
 
@@ -111,6 +149,8 @@ Inga bibliotek behövs utöver ESP32-kärnan.
 4. Gatewayen startar om och ansluter. Öppna `http://433-gateway.local` eller gatewayens IP-adress.
 5. Logga in med användarnamnet `admin` och lösenordet du valde.
 
+<img src="docs/img/setup.png" width="230" alt="Inställningssidan i åtkomstpunktsläge">
+
 Om gatewayen inte kommer in på nätverket inom 45 sekunder startar den åtkomstpunkten igen. Är den redan inställd krävs gatewayens lösenord för att byta nätverk, och den försöker med det sparade nätverket på nytt efter fem minuter.
 
 ## Använda portalen
@@ -183,7 +223,7 @@ Håll BOOT-knappen på XIAO-kortet intryckt i 20 sekunder. Allt raderas: enheter
 Återställning går också att göra från Inställningar i portalen.
 
 - På XIAO ESP32-C3 sitter BOOT på GPIO9, samma ledning som D9/MISO. Firmwaren läser knappen mellan SPI-anropen, så ingen ändring i kopplingen behövs.
-- På XIAO ESP32-C5 sitter BOOT på GPIO28 enligt Seeeds pinlista. Inte provat på kortet.
+- På XIAO ESP32-C5 sitter BOOT på GPIO28 enligt Seeeds pinlista. Återställning med knappen är inte provad på kortet.
 
 ## Uppdatera firmware via WiFi
 
@@ -200,6 +240,7 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 
 | Version | Datum | Ändringar |
 |---|---|---|
+| v0.1.3 | 2026-12-17 | Modellnumren på utrustningen som gatewayen är utvecklad med står i koden, portalen och dokumentationen |
 | v0.1.2 | 2026-12-17 | Biltema: 25 färdiga koder som delas ut i tur och ordning. Gatewayen minns utdelade koder och vägrar spara en kod som en annan enhet har |
 | v0.1.1 | 2026-12-17 | Biltema: nya koder får alltid ett fjärr-ID som börjar på 3 (protokollets variant 1). Varning för enheter med ID från variant 2 |
 | v0.1 | 2026-12-16 | Första versionen |
