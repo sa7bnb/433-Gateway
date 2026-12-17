@@ -175,7 +175,7 @@ Koderna går också att skriva in för hand, till exempel om du har mätt upp de
 
 Radiodelen, uppmätt på en fjärrkontroll: OOK, T ungefär 372 µs, 24 bitar per paket. Synk är T hög och 6T låg. Bit 1 är T hög och 3T låg, bit 0 är 3T hög och T låg. Varje paket sänds 12 gånger.
 
-Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1). Uträkningen ligger i `web/app.html` (`biltEnc` och `biltDec`) och stämmer med alla 24 koder som mättes upp på fjärrkontrollen.
+Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1).
 
 GT-9000 finns i två varianter med olika tabeller. Enligt pilights `quigg_gt9000.c` avgör fjärr-ID:ts första hexadecimala siffra vilken som gäller: 0, 4, 8 och C är variant 2, alla andra variant 1. Biltemas fjärrkontroll är variant 1 (uppmätt ID 3C12), och gatewayen räknar bara enligt variant 1. Portalens uträkning ger samma koder som pilight för alla fjärr-ID i variant 1. Om Biltemas mottagare skiljer på varianterna på samma sätt är inte provat, så nya koder får för säkerhets skull samma första siffra som den riktiga fjärren.
 
