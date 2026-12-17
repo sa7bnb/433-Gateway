@@ -46,7 +46,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - [Versionshantering](#versionshantering)
 - [Kända begränsningar](#kända-begränsningar)
 
-![433 Gateway, kretskort v1.0](img/pcb.png)
+![433 Gateway, kretskort v1.0](img/pcb.svg)
 
 ## Innehåll i repot
 
