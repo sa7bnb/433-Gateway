@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Under uppbyggnad.**
-> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Resten är bara provat i simulering på dator, och XIAO ESP32-C3 är inte provad alls. Räkna med buggar. Använd den inte till något du är beroende av.
+> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Räkna med buggar. Använd den inte till något du är beroende av.
 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
