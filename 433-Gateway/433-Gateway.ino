@@ -5,6 +5,13 @@
   uppdatering via WiFi.
 
   Versionshistorik
+    v0.1.2 2026-12-17 Biltema: 25 färdiga koder (fjärr-ID) som delas ut i tur och ordning när
+                      en ny enhet läggs upp. Gatewayen minns vilka som har delats ut, och en
+                      kod som redan används av en annan enhet går inte att spara.
+    v0.1.1 2026-12-17 Biltema: nya koder som portalen räknar fram får alltid ett fjärr-ID som
+                      börjar på 3, som Biltemas egen fjärrkontroll. Tidigare kunde ID:t börja
+                      på 0, 4, 8 eller C, som hör till protokollets andra variant med andra
+                      tabeller. Portalen varnar för enheter som har ett sådant ID.
     v0.1  2026-12-16  Första versionen: Nexa självlärande och Biltema 35-0136, sändning och
                       mottagning, parning, AP-setup, användare med enhetsbehörighet, scheman
                       med soltider, automationer, uppdatering via WiFi, felsökning av radion,
@@ -53,7 +60,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "0.1"
+#define FW_VERSION "0.1.2"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -153,6 +160,17 @@ static uint32_t txSeq = 0, rxSeq = 0;
 static uint32_t rxLastCode = 0; static uint8_t rxLastUnit = 0, rxLastOn = 0;
 #define BLOG 8
 static uint32_t bLog[BLOG], bSeq = 0;      // senast hörda Biltema-koder, till inspelningen i portalen
+// Färdiga fjärr-ID för nya Biltema-enheter (GT-9000 variant 1, knapp A). Portalen delar ut dem i tur och
+// ordning. biltUsed har en bit per ID som någon gång har sparats i en enhet, och nollställs bara vid
+// fabriksåterställning, så att en borttagen enhets kod inte genast hamnar på en ny mottagare.
+#define BILT_POOL_N 25
+static const uint16_t BILT_POOL[BILT_POOL_N] = {
+  0x333F, 0x3AE0, 0x3803, 0x3144, 0x30B5, 0x37E6, 0x39F5, 0x35A6,
+  0x3E4A, 0x34F5, 0x3F28, 0x3F21, 0x3CC6, 0x3B05,
+  0x31F3, 0x3869, 0x33BF, 0x3969, 0x3320, 0x36E1, 0x3B07, 0x326A,
+  0x351E, 0x3B77, 0x3037
+};
+static uint32_t biltUsed = 0;
 static uint32_t inpLast[MAX_INP];          // millis när sändaren senast hördes, 0 = aldrig
 static uint32_t revertAt[MAX_RULE];        // millis när regeln ska återställa, 0 = ingen
 static bool     devDirty = false; static uint32_t devDirtyAt = 0;
@@ -202,6 +220,7 @@ static void loadAll() {
   loadBlob("inp", inp, sizeof(inp));     loadBlob("rule", rule, sizeof(rule));
   loadBlob("usr", users, sizeof(users)); loadBlob("ses", sess, sizeof(sess));
   loadBlob("cfg", &cfg, sizeof(cfg));     loadBlob("cod", cod, sizeof(cod));
+  loadBlob("bpu", &biltUsed, sizeof(biltUsed));
   if (cfg.magic != CFG_MAGIC) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.magic = CFG_MAGIC;
@@ -514,7 +533,9 @@ static void fireInput(int i, bool on) {
     revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
   }
 }
-// Biltema 35-0136 använder GT-9000 version 1 (känt från FHEM-modulen SD_GT). Koden är sex halvbytes:
+// Biltema 35-0136 använder GT-9000 version 1 (känt från FHEM-modulen SD_GT och pilights quigg_gt9000.c,
+// som ger samma koder). Version 2 har andra tabeller och gäller fjärr-ID som börjar på 0, 4, 8 eller C;
+// den stöds inte här, och portalen ger därför bara ut ID som börjar på 3. Koden är sex halvbytes:
 // fjärr-ID, tre kedjade halvbytes, läge och knapp. Tabellerna står i rc-switch-form, den mottagna
 // koden är inverterad mot den. Ger 1 = på, 0 = av, -1 = inte en giltig kod.
 #define BILT_ALL 2                                       // knappen Alla
@@ -747,6 +768,11 @@ static void hState() {
   o += "{\"fw\":\"" FW_VERSION "\",\"build\":\"" FW_BUILD "\",\"prevFw\":"; jStr(o, prevFw);
   o += ",\"user\":"; jStr(o, users[u].name);
   o += ",\"admin\":"; o += adm ? "true" : "false";
+  if (adm) {                                             // Biltemas färdiga koder och vilka som har delats ut
+    o += ",\"bpool\":[";
+    for (int i = 0; i < BILT_POOL_N; i++) { if (i) o += ','; o += BILT_POOL[i]; }
+    o += "],\"bused\":"; o += biltUsed;
+  }
   o += ",\"ssid\":"; jStr(o, WiFi.SSID().c_str());
   o += ",\"ip\":\""; o += WiFi.localIP().toString();
   o += "\",\"rssi\":"; o += (int)WiFi.RSSI();
@@ -876,6 +902,15 @@ static void hDevSave() {
     if (a < 0 || b < 0) { sendErr("Skriv högst fyra koder per rad, sex tecken var, till exempel C0B4A3."); return; }
     if (a == 0 || b == 0) { sendErr("Spela in minst en kod för På och en för Av."); return; }
     for (int i = 0; i < a; i++) for (int k = 0; k < b; k++) if (nc.on[i] == nc.off[k]) { sendErr("Samma kod kan inte vara både På och Av."); return; }
+    for (int j = 0; j < MAX_DEV; j++) {                  // en kod får bara finnas i en enhet
+      if (j == id || !dev[j].used || dev[j].proto != PROTO_BILT) continue;
+      for (int i = 0; i < BILT_CODES; i++) for (int k = 0; k < BILT_CODES; k++) {
+        uint32_t x = i < a ? nc.on[i] : 0, y = i < b ? nc.off[i] : 0;
+        if ((x && (x == cod[j].on[k] || x == cod[j].off[k])) || (y && (y == cod[j].on[k] || y == cod[j].off[k]))) {
+          sendErr("Koden används redan av en annan enhet. Tryck Ny kod."); return;
+        }
+      }
+    }
   } else if (code < 1 || code > 0x3FFFFFF) { sendErr("Ogiltig radiokod."); return; }
   if (id < 0) { for (int i = 0; i < MAX_DEV; i++) if (!dev[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler enheter."); return; } memset(&dev[id], 0, sizeof(Device)); dev[id].level = 15; }
   else if (id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
@@ -885,6 +920,14 @@ static void hDevSave() {
   d.type = (!bilt && argInt("type", 0)) ? 1 : 0; d.code = code; d.unit = bilt ? 0 : constrain(argInt("unit", 0), 0, 15); d.fav = argInt("fav", 0) ? 1 : 0;
   cod[id] = nc; codIdx[id] = 0;
   saveDev(); saveCod();
+  if (bilt) {                                            // kom ihåg vilka färdiga koder som har delats ut
+    uint32_t was = biltUsed; uint16_t sys; uint8_t un;
+    for (int i = 0; i < BILT_CODES; i++) {
+      if (!nc.on[i] || biltDecode(nc.on[i], sys, un) < 0) continue;
+      for (int k = 0; k < BILT_POOL_N; k++) if (BILT_POOL[k] == sys) biltUsed |= 1UL << k;
+    }
+    if (biltUsed != was) prefs.putBytes("bpu", &biltUsed, sizeof(biltUsed));
+  }
   String o = "{\"ok\":true,\"id\":"; o += id; o += '}';
   sendJson(200, o);
 }
