@@ -340,6 +340,9 @@ const cds=x=>x.value.trim().split(/[\s,;]+/).filter(Boolean).map(v=>v.toUpperCas
 // sex halvbytes: fjärr-ID, tre kedjade halvbytes, läge och knapp. Varje halvbyte i kedjan är nästa
 // halvbyte XOR en tabell på den själv, så en hel kod går att räkna fram från fjärr-ID, knapp och läge.
 // Tabellerna står i rc-switch-form; koderna i fälten är rtl_433-form, alltså inverterade.
+// Protokollet finns i två varianter med olika tabeller. Enligt pilight (quigg_gt9000.c) avgör fjärr-ID:ts
+// första siffra vilken som gäller: 0, 4, 8 och C är variant 2, alla andra variant 1. Biltemas fjärr är
+// variant 1 (uppmätt ID 3C12), och tabellerna här är variant 1. Nya koder får därför alltid börja på 3.
 const GTH=[0,9,15,4,10,13,5,11,3,2,1,7,14,6,12,8],GTI=[];GTH.forEach((v,i)=>{GTI[v]=i});
 const GTU={12:['A',[10,6,1,5],[7,2,8,11]],5:['B',[15,14,0,3],[13,4,12,9]],14:['C',[7,2,8,11],[10,6,1,5]],7:['D',[13,4,12,9],[15,14,0,3]],2:['Alla',[7,2,8,11],[10,6,1,5]]};
 const hx=(v,n)=>v.toString(16).toUpperCase().padStart(n,'0');
@@ -351,12 +354,23 @@ function biltDec(code){
 const v=~code&0xFFFFFF,n=i=>v>>20-4*i&15;
 return {sys:n(0)<<12|(n(2)^GTH[n(1)])<<8|(n(3)^GTH[n(2)])<<4|n(4)^GTH[n(3)],unit:n(5),n4:n(4)};
 }
+const biltV2=sys=>!(sys>>12&3);
+// Nästa lediga av gatewayens färdiga koder (S.bpool): först de som aldrig har delats ut, sedan de som har
+// använts av en borttagen enhet (S.bused har en bit per kod). cur är koden som står i fältet nu, så att
+// Ny kod går vidare till nästa. Är alla upptagna slumpas ett fjärr-ID som börjar på 3. i = -1 då.
+const biltNew=(used,cur)=>{
+const pool=S.bpool||[],free=pool.map((y,i)=>({y,i,old:S.bused>>>i&1})).filter(x=>!used.includes(x.y));
+const c=free.filter(x=>!x.old).concat(free.filter(x=>x.old));
+if(c.length)return c[(c.findIndex(x=>x.y==cur)+1)%c.length];
+let y;do y=0x3000|Math.floor(Math.random()*4096);while(used.includes(y)||pool.includes(y));return {y,i:-1};
+};
 const biltSet=(sys,unit)=>({con:GTU[unit][1].map(x=>hx(biltEnc(sys,unit,x),6)).join(' '),coff:GTU[unit][2].map(x=>hx(biltEnc(sys,unit,x),6)).join(' ')});
 // "Fjärr-ID 3C12, knapp A" om alla koder hör till samma fjärr och knapp, annars tom text
 function biltInfo(con,coff){
 const a=con.map(h=>[biltDec(parseInt(h,16)),1]).concat(coff.map(h=>[biltDec(parseInt(h,16)),2]));
 if(!a.length||a.some(([d,k])=>d.sys!=a[0][0].sys||d.unit!=a[0][0].unit||!GTU[d.unit]||!GTU[d.unit][k].includes(d.n4)))return '';
-return `Fjärr-ID ${hx(a[0][0].sys,4)}, knapp ${GTU[a[0][0].unit][0]}.`;
+const pn=(S.bpool||[]).indexOf(a[0][0].sys);
+return `Fjärr-ID ${hx(a[0][0].sys,4)}, knapp ${GTU[a[0][0].unit][0]}.`+(pn>=0&&a[0][0].unit==12?` Kod nr ${pn+1} av ${S.bpool.length}.`:'')+(biltV2(a[0][0].sys)?` ID:t börjar på ${hx(a[0][0].sys>>12,1)} och hör till en annan variant av protokollet, så mottagaren kan missa de flesta kommandon. Tryck Ny kod, spara och para mottagaren igen.`:'');
 }
 let recStop=null,bgen=false;
 // Biltema: samla koderna som fjärrkontrollen växlar mellan. which = 'con' (På) eller 'coff' (Av).
@@ -416,10 +430,10 @@ n?r=>{const x=dev(r.id);if(x)pairDlg(x)}:null);
 const fc=$('#fcon',df),fo=$('#fcoff',df),st=$('#rst',df);
 const gen=()=>{
 if(recStop)recStop();
-const used=S.dev.filter(x=>x.con).map(x=>biltDec(parseInt(x.con,16)).sys);let y;
-do y=1+Math.floor(Math.random()*65535);while(used.includes(y));
+const used=S.dev.filter(x=>x.con).map(x=>biltDec(parseInt(x.con,16)).sys).concat(S.inp.filter(x=>x.proto==1).map(x=>x.code));
+const cur=cds(fc)[0],n=biltNew(used,cur?biltDec(parseInt(cur,16)).sys:-1),y=n.y;
 const c=biltSet(y,12);fc.value=c.con;fo.value=c.coff;bgen=true;
-st.textContent=`Ny kod: fjärr-ID ${hx(y,4)}, knapp A. Spara och para sedan mottagaren.`;
+st.textContent=(n.i<0?`${S.bpool?'Alla färdiga koder används. ':''}Slumpad kod: fjärr-ID ${hx(y,4)}, knapp A.`:`Kod nr ${n.i+1} av ${S.bpool.length}: fjärr-ID ${hx(y,4)}, knapp A.${n.old?' Den har använts av en enhet som är borttagen.':''}`)+' Spara och para sedan mottagaren.';
 };
 const sys=()=>{const b=val('fproto')=='1';$('#pnexa',df).hidden=b;$('#pbilt',df).hidden=!b;if(recStop)recStop();if(b&&!fc.value.trim()&&!fo.value.trim())gen()};
 bgen=false;fc.oninput=fo.oninput=()=>{bgen=false;st.textContent=biltInfo(cds(fc),cds(fo))};
