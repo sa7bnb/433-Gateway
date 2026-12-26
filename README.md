@@ -2,10 +2,11 @@
 
 > [!WARNING]
 > **Under uppbyggnad.**
-> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. 
+> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Gatewayen hör också Biltemas brandvarnare. Använd den aldrig som enda brandlarm.
+
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
-Två system stöds: **Nexa,Proove självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**.
+Två system stöds: **Nexa,Proove självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**. Gatewayen tar dessutom emot **Biltema temperatursensor 84-0815** och **Biltema brandvarnare 21-8005**.
 
 Gatewayen är utvecklad med den här utrustningen:
 
@@ -13,13 +14,17 @@ Gatewayen är utvecklad med den här utrustningen:
 |---|---|---|
 | Nexa fjärrkontroll | LYCT-705 | Signalerna är uppmätta med `rtl_433`. Inläsning som enhet och som sändare är provad |
 | Nexa stickproppsmottagare | MYCR-250 | Mottagaren för Nexa-protokollet |
-| Biltema fjärrströmbrytare | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
+| [Biltema temperatursensor](https://www.biltema.se/kontor---teknik/vaderstationer/extra-sensor-till-84-081214-2000063827) | 84-0815 | Signalen är uppmätt med `rtl_433` |
+| [Biltema brandvarnare](https://www.biltema.se/hem/sakerhet/brandvarnare/brandvarnare-optisk-2-x-aa-2000044121) | 21-8005 | Signalen är uppmätt med RTL-SDR på två brandvarnare |
+| [Biltema fjärrströmbrytare](https://www.biltema.se/bygg/el/fjarrstrombrytare/) | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
+
+Temperatursensorn säljs som extra sensor till Biltemas väderstationer, till exempel [84-0812](https://www.biltema.se/kontor---teknik/vaderstationer/tradlos-vaderstation-2000063796). Väderstationen behövs inte för gatewayen.
 
 Andra självlärande Nexa-produkter och kompatibla märken använder samma protokoll, men är inte provade.
 
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v1.0** (firmware), **v1.0** (kretskort)
+Aktuell version: **v1.01** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
@@ -35,11 +40,14 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 
 ## Innehåll
 
-- [Funktioner](#funktioner-i-v10)
+- [Funktioner](#funktioner-i-v101)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
 - [Första start](#första-start)
 - [Använda portalen](#använda-portalen)
+- [Brandvarnare](#brandvarnare)
+- [Mejl vid brandlarm](#mejl-vid-brandlarm)
+- [Temperatursensorer](#temperatursensorer)
 - [Lysdioder](#lysdioder)
 - [Fabriksåterställning](#fabriksåterställning)
 - [Uppdatera firmware via WiFi](#uppdatera-firmware-via-wifi)
@@ -59,7 +67,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
 | `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v1.0
+## Funktioner i v1.01
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -68,6 +76,10 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - Favoriter på startsidan för snabb av/på.
 - Scheman på klockslag, soluppgång eller solnedgång med förskjutning, per veckodag.
 - Automationer: en fjärrkontroll, rörelsevakt eller dörrsensor kan tända, släcka, växla eller dimra en enhet, med villkor för mörkt/ljust och återställning efter ett antal minuter.
+- Temperatur- och fuktsensorer med protokollet Nexus-TH, till exempel Biltema art.nr 84-0815 (extra sensor till 84-0812_14): mätvärden på Hem, varning när sensorn tystnar eller har lågt batteri, och Byt ID efter batteribyte.
+- Sensorregler: en enhet styrs av temperatur eller luftfuktighet, till exempel en fläkt som startar över 65 % och stannar under 60 %.
+- Brandvarnare Biltema art.nr 21-8005: eget namn på varje, larm överst i portalen tills någon kvitterar, och regler som till exempel tänder lampor.
+- Mejl vid brandlarm via Gmail, med ämnet "Brandlarm - " och brandvarnarens namn.
 - Användare: en administratör och upp till fem vanliga användare. Administratören väljer vilka enheter varje användare får styra.
 - Inloggning som ligger kvar i webbläsaren i ett år.
 - Första start som öppen åtkomstpunkt med sökning efter WiFi-nät.
@@ -76,7 +88,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - Firmwareuppdatering via WiFi med versionskontroll.
 - Fabriksåterställning med BOOT-knappen.
 
-Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler.
+Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler, 8 sensorer, 16 sensorregler, 8 brandvarnare.
 
 ## Hårdvara
 
@@ -128,11 +140,11 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 
 ## Bygga och flasha
 
-1. Installera Arduino IDE och ESP32-kärnan från Espressif, version 3.x.
+1. Installera Arduino IDE och ESP32-kärnan från Espressif. v1.01 är byggd med version 4.0.0.
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
-5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,32 MB), och det behövs två app-partitioner för uppdatering via WiFi.
+5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,53 MB), och det behövs två app-partitioner för uppdatering via WiFi.
 6. Ladda upp.
 
 Inga bibliotek behövs utöver ESP32-kärnan.
@@ -183,7 +195,7 @@ Koderna går också att skriva in för hand, till exempel om du har mätt upp de
 
 Radiodelen, uppmätt på en fjärrkontroll: OOK, T ungefär 372 µs, 24 bitar per paket. Synk är T hög och 6T låg. Bit 1 är T hög och 3T låg, bit 0 är 3T hög och T låg. Varje paket sänds 12 gånger.
 
-Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1). Uträkningen ligger i `web/app.html` (`biltEnc` och `biltDec`) och stämmer med alla 24 koder som mättes upp på fjärrkontrollen.
+Kodens uppbyggnad är känd från FHEM-modulen SD_GT i [RFD-FHEM/RFFHEM](https://github.com/RFD-FHEM/RFFHEM) (GT-9000 version 1). Uträkningen ligger i `433-Gateway/web_ui.h` (`biltEnc` och `biltDec`) och stämmer med alla 24 koder som mättes upp på fjärrkontrollen.
 
 GT-9000 finns i två varianter med olika tabeller. Enligt pilights `quigg_gt9000.c` avgör fjärr-ID:ts första hexadecimala siffra vilken som gäller: 0, 4, 8 och C är variant 2, alla andra variant 1. Biltemas fjärrkontroll är variant 1 (uppmätt ID 3C12), och gatewayen räknar bara enligt variant 1. Portalens uträkning ger samma koder som pilight för alla fjärr-ID i variant 1. Om Biltemas mottagare skiljer på varianterna på samma sätt är inte provat, så nya koder får för säkerhets skull samma första siffra som den riktiga fjärren.
 
@@ -196,6 +208,85 @@ Under **Scheman** väljer du enhet, händelse (tänd, släck eller dimra), tidpu
 Lägg först till en **sändare** under Automationer: ge den ett namn och tryck på fjärrkontrollens knapp eller utlös sensorn när gatewayen lyssnar. Skapa sedan en **regel** som säger vad som ska hända när sändaren slår på eller av. En knapp med På och Av är en enda sändare: lägg upp den en gång och gör en regel för Slår på och en för Slår av. Sändaren kan vara en fjärrkontroll eller sensor för Nexa eller en knapp på Biltemas fjärrkontroll 35-0136.
 
 Exempel: när rörelsevakten i hallen slår på, tänd hallampan, bara när det är mörkt ute, och släck den igen efter fem minuter.
+
+### Brandvarnare
+
+**Gatewayen är ett komplement.** Den är beroende av ström, WiFi och att radiosignalen går fram, och ersätter inte att brandvarnarna hörs i hela bostaden. Koppla gärna ihop brandvarnarna med varandra enligt Biltemas anvisning. Gatewayen lyssnar bara och sänder aldrig till dem.
+
+1. Gå till **Enheter** och välj **Lägg till brandvarnare**.
+2. Håll in brandvarnarens testknapp tills den larmar. Den dyker upp överst i listan.
+3. Välj den, ge den ett namn och spara.
+4. Vänta en halv minut och prova testknappen igen. Nu ska larmet synas överst i portalen.
+
+Larmet visas i alla vyer och för alla användare tills någon trycker **Kvittera**, även efter en omstart. Den röda rutan syns bara när portalen är öppen. Ställ in mejl, se nedan, för att få larmet på andra sätt. Under **Automationer** kan en brandvarnare, eller **Någon brandvarnare**, starta en regel, till exempel tända lampor. Reglerna körs en gång per larm, och igen om brandvarnaren har varit tyst i 30 sekunder.
+
+Protokollet är uppmätt på två brandvarnare: 2-FSK på 433,30 MHz, 100 kbit/s. Samma paket upprepas var 1,5:e ms i ca 1,5 sekunder.
+
+| Byte | Innehåll |
+|---|---|
+| 54 52 4E 49 | Synkord |
+| 4 byte | Brandvarnarens ID |
+| 1 byte | Kommando: 55 = testknapp, 11 = ihopkoppling |
+| 1 byte | Kontrollsumma: ID och kommando summerade |
+
+Vilket kommando som sänds vid riktig rök är inte uppmätt. Gatewayen räknar därför allt utom ihopkoppling som larm. Radion byter till 433,30 MHz i några millisekunder, ungefär tre gånger per sekund, och lyssnar på 433,92 MHz däremellan.
+
+Brandvarnarna har förtur före allt annat:
+
+- Lyssningen fortsätter medan portalen används, vid WiFi-sökning, vid uppdatering och medan gatewayen ansluter till WiFi vid start. En vanlig sändning tar ca en halv sekund, och brandvarnarens varar tre gånger så länge.
+- Larmreglernas kommandon sänds före alla andra som väntar, och äldre kommandon till samma enhet stryks.
+- Ett larm avbryter en pågående parning.
+- Scheman, sensorregler och fjärrkontroller kan fortfarande ändra enheten efter att larmregeln har körts.
+
+### Mejl vid brandlarm
+
+Under **Inställningar → Mejl vid brandlarm** anger du en Gmail-adress, ett applösenord och vem som ska få mejlen. Prova sedan med **Skicka testmejl**.
+
+Så hämtar du ett applösenord:
+
+1. Slå på tvåstegsverifiering på Google-kontot: <https://myaccount.google.com/signinoptions/twosv>
+2. Öppna <https://myaccount.google.com/apppasswords> och logga in med samma konto.
+3. Skriv ett namn, till exempel 433 Gateway, och välj **Skapa**.
+4. Kopiera de 16 bokstäverna till portalen. Google visar dem bara en gång.
+
+- Mejlet skickas direkt när larmet hörs, i bakgrunden. Ämnet är till exempel **Brandlarm - Kök**.
+- Ett tryck på testknappen skickar också mejl, eftersom gatewayen inte kan skilja det från ett riktigt larm.
+- Varje larm ger ett mejl. Larmar samma brandvarnare igen utan att någon har kvitterat, kommer nästa tidigast efter tio minuter.
+- Går mejlet inte iväg görs nya försök, även efter en omstart. Utan internet kommer det inga mejl.
+- Applösenordet sparas okrypterat i gatewayen och visas aldrig i portalen. Det kan när som helst tas bort på Google-kontot. Använd gärna ett eget Gmail-konto för gatewayen.
+- Andra mejlservrar fungerar om de tar emot TLS direkt vid anslutning, oftast port 465.
+
+### Sensorregler
+
+Under **Automationer > Temperatur och luftfuktighet** väljer du sensor, mätvärde, gräns och vad enheten ska göra. Regeln slår till en gång när gränsen passeras. Kryssa i återgång för att göra motsatsen när värdet har vänt, till exempel på över 65 % och av under 60 %. Avståndet mellan gränserna gör att enheten inte slår av och på hela tiden.
+
+- Styr du enheten för hand medan regeln är aktiv gäller ditt val tills gränsen passeras nästa gång.
+- Är sensorn tyst i 30 minuter görs återgången ändå, så att en fläkt inte blir stående på när batteriet tar slut.
+- Gatewayen får ingen kvittens från mottagaren. Låt inte en sensorregel ensam styra något där ett missat kommando är farligt, till exempel ett värmeelement utan egen termostat.
+
+### Temperatursensorer
+
+Sensorn som stöds är Biltema art.nr 84-0815. Andra sensorer med protokollet Nexus-TH kan också fungera, men är inte provade.
+
+Under **Enheter** väljer administratören **Lägg till sensor**. Listan visar de sensorer som gatewayen har hört de senaste fem minuterna, med temperatur, luftfuktighet och signalstyrka. Grannars sensorer kan också synas. Är du osäker, ta ur och sätt i batterierna: sensorn får då ett nytt ID som hamnar överst i listan.
+
+Sensorn slumpar ett nytt ID vid varje batteribyte. Gatewayen känner då inte igen den, och efter 15 minuter visas "Inte hörd på". Öppna sensorn, tryck **Byt ID** och välj den som hördes senast. Namnet behålls.
+
+Mätvärdena visas på **Hem** för alla användare. De sparas inte, så efter en omstart dröjer det upp till ett par minuter innan de visas igen.
+
+Protokollet är uppmätt med rtl_433 (Nexus-TH): OOK på 433,92 MHz, pulser på 500 µs och mellanrum på 1000 µs för 0, 2000 µs för 1 och 4000 µs mellan paketen. Paketet är 36 bitar:
+
+| Bitar | Innehåll |
+|---|---|
+| 8 | ID, slumpas vid batteribyte |
+| 1 | Batteri OK |
+| 1 | Används inte av gatewayen |
+| 2 | Kanal (0 = kanal 1) |
+| 12 | Temperatur i tiondels grader, med tecken |
+| 4 | Alltid 1111 |
+| 8 | Luftfuktighet i procent |
+
+Kontrollsumma saknas. Gatewayen kräver därför två likadana paket i rad och rimliga värden.
 
 ### Användare
 
@@ -237,10 +328,14 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 | Version | Datum | Ändringar |
 |---|---|---|
 | v1.0 | 2026-12-17 | Första utgåvan |
+| v1.01 | 2026-12-26 | Temperatursensor Biltema 84-0815 med Byt ID och sensorregler. Brandvarnare Biltema 21-8005 med larm, kvittering, regler, mejl via Gmail och förtur före allt annat |
 
 ## Ändra webbgränssnittet
 
-`web_ui.h` är genererad. Redigera källfilerna i mappen `web` och bygg om:
+> [!IMPORTANT]
+> Ändringarna i v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna och mejlet ur portalen.
+
+I v1.0 var `web_ui.h` genererad. Redigera källfilerna i mappen `web` och bygg om:
 
 ```
 python3 build_web_ui.py
@@ -257,6 +352,10 @@ python3 build_web_ui.py
 - Provad på en XIAO ESP32-C5: sändning, parning och inläsning av fjärrkontroller för Nexa och Biltema fungerar. XIAO ESP32-C3 är inte provad. Scheman, automationer och uppdatering via WiFi är inte provade på hårdvara.
 - CC1101-registren är valda efter datablad. Räckvidden är inte uppmätt, och mottagningens AGC-värden kan behöva justeras.
 - Nexa självlärande och Biltema 35-0136. Äldre system med kodhjul och andra märkens protokoll stöds inte än.
+- Sensorstödet är provat mot en inspelad signal, och sensorreglerna i simulering, men inget av det på gatewayens egen radio.
+- Brandvarnarstödet är provat mot inspelade paket, och gatewayens egen radio hör dem. Larm vid riktig rök är inte provat.
+- Mejlutskicket är provat mot en simulerad mejlserver, men inte med ett riktigt Gmail-konto.
+- Brandvarnare hörs inte medan gatewayen är strömlös, och inte de första sekunderna efter en omstart.
 - Biltema-stödet bygger på mätningar av en enda fjärrkontroll.
 - Biltema-fjärrkontrollens knapp Alla är inte uppmätt. Stödet för den som sändare följer protokollbeskrivningen och är inte provat.
 - Nexa: gruppknappen (G) kan inte efterliknas än, gatewayen sänder alltid till en enskild kanal.
@@ -271,12 +370,7 @@ python3 build_web_ui.py
 - Spela in och spela upp en fjärrkontrollknapp, för märken utan färdigt protokollstöd.
 - Nexas gruppknapp (G).
 - Stöd för äldre Nexa med kodhjul.
-- Mottagning av temperaturgivare på 433,92 MHz.
 
 ## Radio
 
 Gatewayen sänder på 433,92 MHz med upp till 10 dBm från CC1101-modulen. Du ansvarar själv för att sändaren uppfyller reglerna för licensfri användning där du bor. Ett egenbyggt kort är inte CE-märkt.
-
-## Licens
-
-Ingen licens är vald ännu.
