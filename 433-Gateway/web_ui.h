@@ -59,6 +59,19 @@ button.nm small svg{width:13px;height:13px;vertical-align:-1px;margin-left:4px}
 .row input[type=range]{flex-basis:100%;margin:2px 0 0;accent-color:var(--lamp)}
 .ic{flex:none;border:0;background:none;width:36px;height:36px;border-radius:10px;display:grid;place-items:center;color:var(--mute)}
 .ic:hover{background:var(--press);color:var(--ink)}
+#alarm{display:grid;gap:10px;padding:0 14px 6px;max-width:980px}
+.fire{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:14px 16px;border-radius:var(--r);background:#B3261E;color:#fff}
+.fire div{flex:1;min-width:180px}
+.fire b{display:block;font-size:20px;line-height:1.2}
+.fire small{display:block;font-size:14px;margin-top:3px}
+.fire .btn{background:#fff;border-color:#fff;color:#8C1D18}
+.val{flex:none;text-align:right;font-variant-numeric:tabular-nums;font-size:21px;font-weight:700;letter-spacing:-.02em;line-height:1.2}
+.val small{display:block;font-size:13.5px;font-weight:500;letter-spacing:0;color:var(--mute)}
+.old .val{color:var(--mute)}
+.nm small.al{color:var(--tx)}
+.pick{display:grid;gap:2px;max-height:236px;overflow:auto;border:1.5px solid var(--line);border-radius:10px;padding:4px 12px}
+.pick label{margin:0;padding:8px 0}
+.pick small{display:block;color:var(--mute);font-size:13.5px}
 .star{font-size:21px;line-height:1}
 .star.is{color:var(--lamp)}
 svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -81,7 +94,7 @@ svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .kv dt{color:var(--mute)}
 .kv dd{margin:0;font-variant-numeric:tabular-nums}
 label{display:block;font-size:14px;font-weight:600;margin:14px 0 6px}
-input[type=text],input[type=password],input[type=number],input[type=time],select{width:100%;padding:11px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--paper)}
+input[type=text],input[type=email],input[type=password],input[type=number],input[type=time],select{width:100%;padding:11px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--paper)}
 input:focus,select:focus{border-color:var(--ink);outline:0}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .days{display:flex;gap:6px}
@@ -96,6 +109,11 @@ input:focus,select:focus{border-color:var(--ink);outline:0}
 .lr{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .lr .lnk{padding:0}
 input.cds{font-variant-numeric:tabular-nums;font-size:15px;letter-spacing:.01em}
+details{margin-top:18px}
+.box a,#df a{color:inherit;text-underline-offset:3px;overflow-wrap:anywhere}
+summary{cursor:pointer;font-weight:650;padding:6px 0}
+details ol{margin:6px 0 0;padding-left:22px}
+details li{margin:7px 0}
 .chk{display:flex;align-items:center;gap:10px;font-weight:500;font-size:15px}
 dialog{border:0;padding:0;background:var(--paper);color:var(--ink);border-radius:20px;width:min(480px,100vw - 20px);max-height:92vh}
 dialog::backdrop{background:rgba(10,16,14,.55)}
@@ -117,10 +135,11 @@ progress{width:100%;height:10px;accent-color:var(--ink)}
 nav{top:0;right:auto;width:212px;flex-direction:column;border-top:0;border-right:1px solid var(--line);padding:78px 12px 0;gap:2px}
 nav button{flex:none;display:flex;align-items:center;gap:12px;font-size:15px;padding:11px 12px;border-radius:10px}
 nav button.cur{background:var(--press)}
-header,main{margin-left:212px}
+header,main,#alarm{margin-left:212px}
 header .mark{position:fixed;left:24px;top:20px;z-index:7}
 header{justify-content:flex-end}
 main{padding:4px 28px 40px}
+#alarm{padding:0 28px 8px}
 #toast{bottom:24px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -145,6 +164,7 @@ main{padding:4px 28px 40px}
 <div class="leds" title="Blinkar när gatewayen sänder och tar emot"><span class="tx" id="ltx">TX</span><span class="rx" id="lrx">RX</span></div>
 <div class="clock" id="clk"></div>
 </header>
+<div id="alarm" role="alert" hidden></div>
 <main id="v"></main>
 <nav id="nav">
 <button data-v="home"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg>Hem</button>
@@ -189,6 +209,8 @@ const pct=l=>Math.round((l+1)/16*100);
 const hm=m=>{m=((m%1440)+1440)%1440;return String(m/60|0).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
 const toMin=s=>{const p=s.split(':');return p[0]*60+ +p[1]};
 const dev=id=>S.dev.find(d=>d.id==id),inp=id=>S.inp.find(d=>d.id==id);
+// Regler kan också startas av en brandvarnare: 100 + plats, eller 200 för vilken som helst
+const ruleSrc=id=>id==200?{name:'Någon brandvarnare',smk:1}:id>=100?(x=>x&&{name:x.name,smk:1})(S.smk.find(x=>x.id==id-100)):inp(id);
 function daysTxt(d){if(d==127)return'varje dag';if(d==31)return'vardagar';if(d==96)return'helger';return DAYS.filter((_,i)=>d>>i&1).join(', ')||'ingen dag vald'}
 function schMin(s){if(s.mode==0)return s.h*60+s.m;const b=s.mode==1?S.sun.rise:S.sun.set;return b?((toMin(b)+s.off)%1440+1440)%1440:-1}   // över midnatt: nästa dygn
 function schWhen(s){if(s.mode==0)return hm(s.h*60+s.m);return(s.mode==1?'Soluppgång':'Solnedgång')+(s.off?(s.off>0?' + ':' − ')+Math.abs(s.off)+' min':'')}
@@ -201,9 +223,21 @@ document.body.classList.toggle('usr',!S.admin);$('#nset').textContent=S.admin?'I
 if(!S.admin&&(view=='sch'||view=='auto'))view='home';
 $('#clk').textContent=S.timeOk?S.time:'--:--';
 for(const k of['tx','rx']){const n=S[k+'Seq'];if(seq[k]>=0&&n!=seq[k]){const el=$('#l'+k);el.classList.add('f');setTimeout(()=>el.classList.remove('f'),700)}seq[k]=n}
+alarms();
 const a=document.activeElement;
 if(force||(view!='set'&&!dlg.open&&!(a&&a.type=='range')))render();
 }
+// Larm visas överst i alla vyer tills någon kvitterar.
+let alHtml='';
+function alarms(){
+const f=S.smk.filter(x=>x.al),box=$('#alarm');
+document.title=f.length?'LARM: '+f.map(x=>x.name).join(', '):'433 Gateway';
+const h=f.map(x=>{const d=x.at?new Date(x.at*1000):null,day=d&&d.toDateString()==new Date().toDateString()?'i dag':d?d.toLocaleDateString('sv-SE'):'';
+return `<div class="fire"><div><b>Brandvarnare larmar: ${esc(x.name)}</b><small>${d?`Larmade ${day} kl. ${d.toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'})}.`:'Klockslaget är okänt.'} ${x.age<0?'':x.age<30?'Hörs nu.':'Hördes senast för '+ago(x.age)+' sedan.'}${['',' Mejl skickas.',' Mejl skickat.',' Mejlet gick inte iväg, nytt försök görs.',' Mejlet kunde inte skickas.'][x.ml]||''}</small><small>Larm och tryck på testknappen ser likadana ut här.</small></div><button class="btn" data-ack="${x.id}">Kvittera</button></div>`}).join('');
+if(h!=alHtml){alHtml=h;box.innerHTML=h}
+box.hidden=!f.length;
+}
+$('#alarm').onclick=async e=>{const b=e.target.closest('[data-ack]');if(!b)return;b.disabled=true;try{const r=await api('/api/smk/ack',{id:b.dataset.ack});if(!r.ok)toast(r.err)}finally{b.disabled=false}load(true)};
 function go(v){view=v;history.replaceState(0,'','#'+v);render();scrollTo(0,0)}
 $('#nav').onclick=e=>{const b=e.target.closest('button');if(b)go(b.dataset.v)};
 
@@ -214,6 +248,18 @@ ${full?`<button class="nm" data-a="edit" aria-label="Ändra ${esc(d.name)}"><b>$
 <div class="rk"><button data-a="on" class="a ${d.on?'sel':''}">På</button><button data-a="off" class="${d.on?'':'sel'}">Av</button></div>
 ${d.type?`<input type="range" min="0" max="15" value="${d.level}" data-a="dim" aria-label="Ljusstyrka ${esc(d.name)}">`:''}
 </div>`;
+}
+// Sensorer. Biltemas sensor sänder ungefär en gång i minuten; efter en kvarts tystnad visas en varning.
+const SEN_OLD=900;
+const degC=t=>(t/10).toFixed(1).replace('.',',').replace('-','−')+' °C';
+const senOld=x=>x.age<0?S.up>SEN_OLD:x.age>SEN_OLD;
+function senRow(x,full){
+const old=senOld(x);
+const st=old?`${x.age<0?'Inte hörd sedan start':'Inte hörd på '+ago(x.age)}${full?'. Har du bytt batteri? Välj Byt ID.':''}`:x.age<0?'Väntar på första mätningen':'Uppdaterad för '+ago(x.age)+' sedan';
+return `<div class="row ${old?'old':''}" data-id="${x.id}">
+<div class="nm"><b>${esc(x.name)}</b><small class="${old?'al':''}">${st}</small>${x.age>=0&&!x.b?'<small class="al">Lågt batteri</small>':''}</div>
+<div class="val">${x.age<0?'–':degC(x.t)}${x.age>=0&&x.h?`<small>${x.h} % fukt</small>`:''}</div>
+${full?`<button class="ic" data-a="senedit" aria-label="Ändra ${esc(x.name)}">${PEN}</button>`:''}</div>`;
 }
 function upcoming(){
 if(!S.timeOk)return[];
@@ -234,6 +280,7 @@ if(!S.dev.length)h+=S.admin?`<p>Det finns inga enheter ännu. Lägg till din fö
 else if(!f.length)h+=`<p>Inga favoriter ännu. ${S.admin?'Tryck på stjärnan vid en enhet för att få den hit.':'Alla enheter finns under Enheter.'}</p><div class="bar"><button class="btn q" data-go="dev">Öppna Enheter</button></div>`;
 else h+=`<div class="grid">${f.map(d=>devRow(d)).join('')}</div>`;
 if(S.dev.length>1)h+=`<div class="bar"><button class="btn q" data-a="alloff">Släck allt</button></div>`;
+if(S.sen.length)h+=`<h2>Sensorer</h2><div class="grid">${S.sen.map(x=>senRow(x)).join('')}</div>`;
 if(u.length)h+=`<h2>Kommande</h2><div class="up">${u.map(x=>`<div><time>${x.t}</time><span>${x.x}${x.d?' i morgon':''}</span></div>`).join('')}</div>`;
 if(S.sun.rise)h+=`<p class="hint" style="margin-top:16px">Solen går upp ${S.sun.rise} och ner ${S.sun.set}.</p>`;
 if(!S.radio)h+=`<p class="hint" style="margin-top:16px;color:var(--tx)">Radiomodulen svarar inte. Kontrollera att CC1101-modulen sitter rätt.</p>`;
@@ -242,7 +289,15 @@ return h;
 dev(){
 return `<h1>Enheter</h1>
 ${S.dev.length?`<div class="${S.admin?'list':'grid'}">${S.dev.map(d=>devRow(d,S.admin)).join('')}</div>`:'<p>En enhet är en mottagare som gatewayen styr, till exempel ett Nexa-uttag eller en dimmer.</p>'}
-${S.admin?'<div class="bar"><button class="btn" data-a="newdev">Lägg till enhet</button></div>':''}`;
+${S.admin?`<div class="bar"><button class="btn" data-a="newdev">Lägg till enhet</button></div>
+<h2>Sensorer</h2>
+<p class="hint">Temperatursensor som stöds: Biltema art.nr 84-0815. Andra sensorer med protokollet Nexus kan också fungera.</p>
+${S.sen.length?`<div class="list">${S.sen.map(x=>senRow(x,true)).join('')}</div>`:''}
+<div class="bar"><button class="btn q" data-a="newsen">Lägg till sensor</button></div>
+<h2>Brandvarnare</h2>
+<p class="hint">Brandvarnare som stöds: Biltema art.nr 21-8005. Gatewayen är ett komplement och ersätter inte att brandvarnarna hörs i hela bostaden.</p>
+${S.smk.length?`<div class="list">${S.smk.map(x=>`<div class="row" data-id="${x.id}"><div class="nm"><b>${esc(x.name)}</b><small class="${x.al?'al':''}">${x.al?'Larm, inte kvitterat':x.age<0?'Inte hörd sedan gatewayen startade':'Senast hörd för '+ago(x.age)+' sedan'}</small></div><button class="ic" data-a="smkedit" aria-label="Ändra ${esc(x.name)}">${PEN}</button></div>`).join('')}</div>`:''}
+<div class="bar"><button class="btn q" data-a="newsmk">Lägg till brandvarnare</button></div>`:''}`;
 },
 sch(){
 const tm=s=>{const m=schMin(s);return m<0?1e4:m};
@@ -257,15 +312,22 @@ ${r?`<div class="list">${r}</div>`:'<p>Ett schema tänder eller släcker en enhe
 },
 auto(){
 const EV=['slår av','slår på','används'],CO=['','Bara när det är mörkt ute','Bara när det är ljust ute'];
-const r=S.rule.map(x=>{const i=inp(x.inp),d=dev(x.dev);return `<div class="row" data-id="${x.id}">
+const r=S.rule.map(x=>{const i=ruleSrc(x.inp),d=dev(x.dev);return `<div class="row" data-id="${x.id}">
 <input type="checkbox" class="sw" data-a="ruleen" ${x.en?'checked':''} aria-label="Aktiv">
-<div class="nm wrap"><b>När <strong>${i?esc(i.name):'?'}</strong> ${EV[x.ev]}: <strong>${d?esc(d.name):'?'}</strong> ${actTxt(x.act,x.lvl)}${x.revert?', återställs efter '+x.revert+' min':''}</b>${x.cond?`<small>${CO[x.cond]}</small>`:''}</div>
+<div class="nm wrap"><b>När <strong>${i?esc(i.name):'?'}</strong> ${i&&i.smk?'larmar':EV[x.ev]}: <strong>${d?esc(d.name):'?'}</strong> ${actTxt(x.act,x.lvl)}${x.revert?', återställs efter '+x.revert+' min':''}</b>${x.cond?`<small>${CO[x.cond]}</small>`:''}</div>
 <button class="ic" data-a="ruleedit" aria-label="Ändra regel">${PEN}</button></div>`}).join('');
 const t=S.inp.map(i=>`<div class="row" data-id="${i.id}"><div class="nm"><b>${esc(i.name)}</b><small>${i.last<0?'Inte hörd sedan start':'Senast hörd för '+ago(i.last)+' sedan'}</small></div>
 <button class="ic" data-a="inpedit" aria-label="Ändra ${esc(i.name)}">${PEN}</button></div>`).join('');
+const sr=S.srule.map(x=>{const q=S.sen.find(y=>y.id==x.sen),d=dev(x.dev);return `<div class="row" data-id="${x.id}">
+<input type="checkbox" class="sw" data-a="sren" ${x.en?'checked':''} aria-label="Aktiv">
+<div class="nm wrap"><b>När <strong>${q?esc(q.name):'?'}</strong> är ${x.dir?'under':'över'} ${srVal(x.what,x.lim)}: <strong>${d?esc(d.name):'?'}</strong> ${x.act==0?'stängs av':x.act==1?'slås på':'dimras till '+pct(x.lvl)+' %'}${x.back?`, ${x.act==0?'slås på':'stängs av'} igen ${x.dir?'över':'under'} ${srVal(x.what,x.blim)}`:''}</b>${x.en&&x.active?'<small>Gränsen är passerad nu</small>':''}</div>
+<button class="ic" data-a="sredit" aria-label="Ändra sensorregel">${PEN}</button></div>`}).join('');
 return `<h1>Automationer</h1>
-${r?`<div class="list">${r}</div>`:'<p>En regel låter en fjärrkontroll, rörelsevakt eller dörrsensor styra dina enheter via gatewayen.</p>'}
-<div class="bar"><button class="btn" data-a="newrule" ${S.inp.length&&S.dev.length?'':'disabled'}>Lägg till regel</button></div>
+${r?`<div class="list">${r}</div>`:'<p>En regel låter en fjärrkontroll, rörelsevakt, dörrsensor eller brandvarnare styra dina enheter via gatewayen.</p>'}
+<div class="bar"><button class="btn" data-a="newrule" ${(S.inp.length||S.smk.length)&&S.dev.length?'':'disabled'}>Lägg till regel</button></div>
+<h2>Temperatur och luftfuktighet</h2>
+${sr?`<div class="list">${sr}</div>`:`<p class="hint">${S.sen.length?'En sensorregel styr en enhet efter ett mätvärde, till exempel en fläkt när fukten är hög.':'Lägg först till en sensor under Enheter. Sedan kan den till exempel starta en fläkt när fukten är hög.'}</p>`}
+<div class="bar"><button class="btn q" data-a="newsr" ${S.sen.length&&S.dev.length?'':'disabled'}>Lägg till sensorregel</button></div>
 <h2>Sändare som gatewayen lyssnar på</h2>
 ${t?`<div class="list">${t}</div>`:'<p class="hint">Lägg till en fjärrkontrollknapp eller sensor här, så kan du använda den i en regel.</p>'}
 <div class="bar"><button class="btn q" data-a="newinp">Lägg till sändare</button></div>`;
@@ -277,12 +339,17 @@ const pw=`<div class="box"><label for="po">Nuvarande lösenord</label><input id=
 const th=document.documentElement.dataset.theme||'',look=`<h2>Utseende</h2><div class="box"><label for="sth" style="margin-top:0">Färgläge i den här webbläsaren</label><select id="sth" data-a="theme">${opts([['','Följ enhetens inställning'],['light','Ljust'],['dark','Mörkt']],th)}</select></div>`;
 if(!S.admin)return `<h1>Konto</h1><p>Inloggad som ${esc(S.user)}. Du kan tända och släcka de enheter som administratören har gett dig.</p>${look}<h2>Byt lösenord</h2>${pw}<div class="bar"><button class="btn q" data-a="logout">Logga ut</button></div>`;
 return `<h1>Inställningar</h1>
-<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd><dt>Utvecklad med</dt><dd>Nexa LYCT-705 och MYCR-250, Biltema 35-0136</dd></dl></div>
+<div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd><dt>Utvecklad med</dt><dd>Nexa LYCT-705 och MYCR-250, Biltema 35-0136, Biltema temperatursensor 84-0815, Biltema brandvarnare 21-8005</dd></dl></div>
 ${look}
 <h2>Användare</h2>
 <p class="hint">Användare kan tända, släcka och dimra enheter, men inte ändra något. Du är inloggad som ${esc(S.user)}.</p>
 ${S.users.filter(u=>!u.admin).length?`<div class="list">${S.users.filter(u=>!u.admin).map(u=>`<div class="row" data-id="${u.id}"><div class="nm"><b>${esc(u.name)}</b><small>${u.all?'Får styra alla enheter':'Får styra '+S.dev.filter(d=>u.devs>>>d.id&1).length+' av '+S.dev.length+' enheter'}</small></div><button class="ic" data-a="useredit" aria-label="Ändra ${esc(u.name)}">${PEN}</button></div>`).join('')}</div>`:''}
 <div class="bar"><button class="btn q" data-a="newuser">Lägg till användare</button></div>
+<h2>Mejl vid brandlarm</h2>
+<div class="box"><p style="margin-top:0">${S.mail?`På. Skickas till ${esc(S.mailTo.split(',').join(', '))}.`:S.mailTo?'Avstängt.':'Inte inställt.'}</p>
+<p class="hint">När en brandvarnare larmar skickas ett mejl direkt, med ämnet ”Brandlarm - ” och brandvarnarens namn.</p>
+<div class="bar" style="margin-left:0"><button class="btn" data-a="mailset">${S.mailTo?'Ändra mejlkonto':'Ställ in mejl'}</button>${S.mailTo?'<button class="btn q" data-a="mailtest">Skicka testmejl</button>':''}</div>
+<p id="mst" aria-live="polite" style="margin:12px 0 0" hidden></p></div>
 <h2>Byt ditt lösenord</h2>${pw}
 <h2>WiFi</h2>
 <div class="box"><p class="hint">Byt nätverk eller WiFi-lösenord. Gatewayen startar om och ansluter. Om det misslyckas startar WiFi-nätet 433-Gateway så att du kan försöka igen.</p>
@@ -498,17 +565,19 @@ const kv=$('#rkv',df),tx=$('#rtx',df);let b=null,mx=-200,quiet=0;
 const r=await api('/api/radio');
 if(r&&r.state!=null&&kv.isConnected){
 b=b||r;mx=Math.max(mx,r.rssi);quiet=r.eps?0:quiet+1;
-const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs;
+const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs,xf=r.xf-b.xf,sf=r.sf-b.sf;
 kv.innerHTML=`<dt>Radiokrets</dt><dd>${r.ok?'Svarar, version '+r.ver:'Svarar inte'}</dd>
 <dt>Läge</dt><dd>${r.state==13?'Tar emot':'Tar inte emot (läge '+r.state+')'}</dd>
 <dt>Signalstyrka</dt><dd>${r.rssi} dBm, högst ${mx} dBm</dd>
 <dt>Flanker på GDO2</dt><dd>${r.eps} per sekund</dd>
 <dt>Nexa</dt><dd>${nf} paket, ${ns} startpulser</dd>
 <dt>Biltema</dt><dd>${bf} paket, ${bs} synkpulser</dd>
+<dt>Nexus</dt><dd>${xf} paket</dd>
+<dt>Brandvarnare</dt><dd>${sf} träffar, ${r.sb-b.sb} felaktiga paket. Starkaste signal på 433,30 MHz senaste 30 s: ${r.sp} dBm</dd>
 <dt>Sändare</dt><dd>${r.rmt?'Hårdvarutimer':'Programstyrd (reserv)'}, ${r.txSeq} sändningar</dd>`;
 tx.textContent=!r.ok?'Radiomodulen svarar inte. Kontrollera SCK, MISO, MOSI, CSN och matningen.'
 :r.state!=13?'Radion står inte i mottagningsläge.'
-:nf+bf>0?'Paket tas emot. Mottagningen fungerar.'
+:nf+bf+xf+sf>0?'Paket tas emot. Mottagningen fungerar.'
 :quiet>=3?'Inga flanker kommer in. Kontrollera ledningen från GDO2 på radiomodulen till D4.'
 :'Radion lyssnar men har inte känt igen något paket än. Tryck på en knapp på fjärrkontrollen.';
 }
@@ -534,6 +603,140 @@ await api('/api/dev/pair',{id:d.id,on:x=='pair'?1:0});
 setTimeout(()=>{if(dlg.open)$('#pst',df).textContent=x=='pair'?'Koden är sänd. Bekräftade inte mottagaren? Sätt den i inlärningsläge igen och tryck Para.':'Borttagningen är sänd.'},2600);
 };
 dlg.showModal();
+}
+const srVal=(w,v)=>w?String(v/10).replace('.',',')+' % fukt':degC(v);
+function srDlg(x){
+const n=!x;x=x||{id:-1,en:1,sen:S.sen[0].id,what:1,dir:0,lim:650,dev:S.dev[0].id,act:1,lvl:15,back:1,blim:600};
+openDlg(n?'Ny sensorregel':'Ändra sensorregel',`
+<div class="two"><div><label for="fsen">När sensorn</label><select id="fsen">${opts(S.sen.map(y=>[y.id,y.name]),x.sen)}</select></div>
+<div><label for="fwhat">visar</label><select id="fwhat">${opts([[1,'Luftfuktighet'],[0,'Temperatur']],x.what)}</select></div></div>
+<div class="two"><div><label for="fdir">som är</label><select id="fdir">${opts([[0,'Över'],[1,'Under']],x.dir)}</select></div>
+<div><label for="flim" id="llim"></label><input id="flim" type="number" required value="${x.lim/10}"></div></div>
+<div class="two"><div><label for="fdev">ska enheten</label><select id="fdev">${devOpts(x.dev)}</select></div>
+<div><label for="fact">göra detta</label><select id="fact">${opts([[1,'Slås på'],[0,'Stängas av'],[2,'Dimras till']],x.act)}</select></div></div>
+${lvlField(x.lvl,x.act==2)}
+<label class="chk" style="margin-top:18px"><input type="checkbox" id="fback" ${x.back?'checked':''}> <span id="lback"></span></label>
+<div id="wbl"><label for="fblim" id="lbl"></label><input id="fblim" type="number" required value="${x.blim/10}">
+<p class="hint" style="margin:8px 0 0">Avståndet mellan gränserna gör att enheten inte slår av och på hela tiden. Återgången görs också om sensorn är tyst i 30 minuter.</p></div>`,
+()=>api('/api/srule/save',{id:x.id,en:x.en,sen:val('fsen'),what:val('fwhat'),dir:val('fdir'),lim:Math.round(val('flim')*10),dev:val('fdev'),act:val('fact'),lvl:val('flvl'),back:$('#fback',df).checked?1:0,blim:Math.round((val('fblim')||0)*10)}),
+n?null:()=>api('/api/srule/del',{id:x.id}),null,'Ta bort sensorregeln?');
+const sync=()=>{
+const w=val('fwhat')==1,u=val('fdir')==1,un=w?'%':'°C',b=$('#fback',df).checked;
+$('#llim',df).textContent='Gräns, '+un;
+$('#lback',df).textContent=(val('fact')==0?'Slå på':'Stäng av')+' igen när värdet har '+(u?'stigit':'sjunkit');
+$('#lbl',df).textContent=(u?'Till över, ':'Till under, ')+un;
+for(const i of['#flim','#fblim']){const e=$(i,df);e.min=w?0:-40;e.max=w?100:70;e.step=w?1:.1}
+$('#wbl',df).hidden=!b;$('#fblim',df).disabled=!b;$('#lvlw',df).hidden=val('fact')!=2;
+};
+$('#fwhat',df).onchange=$('#fdir',df).onchange=()=>{const d=val('fwhat')==1?[[65,60],[40,45]]:[[25,23],[5,7]],y=d[val('fdir')];$('#flim',df).value=y[0];$('#fblim',df).value=y[1];sync()};
+$('#fact',df).onchange=$('#fback',df).onchange=sync;sync();
+}
+const senTxt=(c,ch)=>`ID ${c}, kanal ${ch+1}`;
+// Lägg till sensor, ändra namn och Byt ID. Listan visar det gatewayen har hört de senaste fem minuterna.
+function senDlg(x){
+const n=!x;x=x||{id:-1,name:'',code:-1,ch:0};
+let sel=n?'':x.code+':'+x.ch;
+openDlg(n?'Ny sensor':'Ändra sensor',`
+<label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(x.name)}" placeholder="Till exempel Balkongen">
+${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 84-0815.</p>':''}
+${n?'':`<label>Sensor</label><div class="code"><span id="stx">${senTxt(x.code,x.ch)}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`}
+<div id="spw" ${n?'':'hidden'}><label id="splb">${n?'Välj sensor':'Välj sensorns nya ID'}</label><div class="pick" id="sp" role="radiogroup" aria-labelledby="splb"></div>
+<p class="hint" id="sph" style="margin:8px 0 0" aria-live="polite">Lyssnar. Sensorn sänder ungefär en gång i minuten, och direkt när du sätter i batterierna.</p>
+<p class="hint" style="margin:8px 0 0">${n?'Grannars sensorer kan också synas. Jämför temperaturen, eller ta ur och sätt i batterierna: då får sensorn ett nytt ID som hamnar överst.':'Sensorn får ett nytt ID vid varje batteribyte. Den som hördes senast står överst. Namnet behålls.'}</p></div>`,
+()=>{if(!sel)return{ok:false,err:'Välj en sensor i listan.'};const p=sel.split(':');return api('/api/sen/save',{id:x.id,name:val('fname'),code:p[0],ch:p[1]})},
+n?null:()=>api('/api/sen/del',{id:x.id}),null,n?'':`Ta bort sensorn ${x.name}? Sensorreglerna som använder den tas också bort.`);
+const box=$('#sp',df),rows={};
+box.onchange=e=>{sel=e.target.value;const p=sel.split(':');if(!n)$('#stx',df).textContent=senTxt(+p[0],+p[1])};
+async function listen(){
+while(dlg.open&&box.isConnected){
+let r=null;try{r=await api('/api/sen/heard')}catch(e){}
+if(!box.isConnected)return;
+if(r&&r.heard){
+const seen={};
+r.heard.sort((a,b)=>a.age-b.age).forEach((m,i)=>{
+const k=m.code+':'+m.ch,o=S.sen.find(y=>y.id!=x.id&&y.code==m.code&&y.ch==m.ch);seen[k]=1;
+let l=rows[k];
+if(!l){l=rows[k]=document.createElement('label');l.className='chk';l.innerHTML=`<input type="radio" name="sp" value="${k}"><span><b></b><small></small></span>`;l.firstChild.checked=k==sel}
+l.firstChild.disabled=!!o;
+$('b',l).textContent=degC(m.t)+(m.h?`, ${m.h} %`:'');
+$('small',l).textContent=`${senTxt(m.code,m.ch)}, ${m.rssi} dBm, för ${ago(m.age)} sedan`+(o?`. Används av ${o.name}`:!n&&m.code==x.code&&m.ch==x.ch?'. Nuvarande':'');
+if(box.children[i]!==l)box.insertBefore(l,box.children[i]||null);
+});
+for(const k in rows)if(!seen[k]&&k!=sel){rows[k].remove();delete rows[k]}
+}
+box.hidden=!box.children.length;
+await new Promise(r=>setTimeout(r,2000));
+}
+}
+box.hidden=true;
+if(n)listen();else $('#bswap',df).onclick=e=>{e.target.hidden=true;$('#spw',df).hidden=false;listen()};
+}
+// Brandvarnare: listan visar dem som har hörts de senaste tio minuterna.
+function smkDlg(x){
+const n=!x;x=x||{id:-1,name:'',code:''};
+let sel=x.code;
+openDlg(n?'Ny brandvarnare':'Ändra brandvarnare',`
+<label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(x.name)}" placeholder="Till exempel Kök">
+${n?'':`<label>Brandvarnare</label><div class="code"><span id="stx">ID ${x.code}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`}
+<div id="spw" ${n?'':'hidden'}><label id="splb">Välj brandvarnare</label><div class="pick" id="sp" role="radiogroup" aria-labelledby="splb" hidden></div>
+<p class="hint" style="margin:8px 0 0" aria-live="polite" id="sph">Lyssnar. Håll in testknappen på brandvarnaren tills den larmar. Den som hördes senast står överst.</p></div>
+${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 21-8005.</p>':''}`,
+()=>sel?api('/api/smk/save',{id:x.id,name:val('fname'),code:sel}):{ok:false,err:'Tryck på testknappen och välj brandvarnaren i listan.'},
+n?null:()=>api('/api/smk/del',{id:x.id}),null,n?'':`Ta bort brandvarnaren ${x.name}? Reglerna som använder den tas också bort.`);
+const box=$('#sp',df),rows={};
+box.onchange=e=>{sel=e.target.value;if(!n)$('#stx',df).textContent='ID '+sel};
+async function listen(){
+while(dlg.open&&box.isConnected){
+let r=null;try{r=await api('/api/smk/heard')}catch(e){}
+if(!box.isConnected)return;
+if(r&&r.heard)r.heard.sort((a,b)=>a.age-b.age).forEach((m,i)=>{
+const o=S.smk.find(y=>y.id!=x.id&&y.code==m.code);let l=rows[m.code];
+if(!l){l=rows[m.code]=document.createElement('label');l.className='chk';l.innerHTML=`<input type="radio" name="sp" value="${m.code}"><span><b></b><small></small></span>`;l.firstChild.checked=m.code==sel}
+l.firstChild.disabled=!!o;
+$('b',l).textContent='ID '+m.code;
+$('small',l).textContent=`Hörd för ${ago(m.age)} sedan`+(m.cmd==17?', ihopkoppling':'')+(o?`. Används av ${o.name}`:'');
+if(box.children[i]!==l)box.insertBefore(l,box.children[i]||null);
+});
+box.hidden=!box.children.length;
+await new Promise(r=>setTimeout(r,1500));
+}
+}
+if(n)listen();else $('#bswap',df).onclick=e=>{e.target.hidden=true;$('#spw',df).hidden=false;listen()};
+}
+// Mejl vid brandlarm. Det sparade applösenordet skickas aldrig hit, bara uppgiften att det finns.
+async function mailDlg(){
+const m=await api('/api/mail'),n=!m.has,gm=!m.host||m.host=='smtp.gmail.com';
+openDlg('Mejl vid brandlarm',`
+<label class="chk"><input type="checkbox" id="fmon" ${n||m.on?'checked':''}> Skicka mejl när en brandvarnare larmar</label>
+<label for="fmu">Gmail-adress att skicka från</label><input id="fmu" type="email" maxlength="70" required value="${esc(m.user)}" autocomplete="off" autocapitalize="off" placeholder="namn@gmail.com">
+<label for="fmp">Applösenord, 16 bokstäver</label><input id="fmp" type="password" maxlength="60" autocomplete="new-password" ${n?'required':'placeholder="Sparat. Lämna tomt för att behålla"'}>
+<details ${n?'open':''}><summary>Så hämtar du ett applösenord</summary>
+<p class="hint">Google släpper inte in gatewayen med ditt vanliga lösenord. Du behöver ett särskilt applösenord, som du kan ta bort när du vill utan att byta ditt vanliga.</p>
+<ol><li>Slå på <a href="https://myaccount.google.com/signinoptions/twosv" target="_blank" rel="noopener">tvåstegsverifiering</a> på Google-kontot, om den inte redan är på.</li>
+<li>Öppna <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a> och logga in med samma konto.</li>
+<li>Skriv ett namn, till exempel 433 Gateway, och välj Skapa.</li>
+<li>Kopiera de 16 bokstäverna och klistra in dem här ovanför. Mellanslagen spelar ingen roll. Google visar dem bara en gång.</li></ol>
+<p class="hint">Finns inte sidan? Då är tvåstegsverifieringen avstängd, eller så tillåter inte kontot applösenord. Det gäller en del jobb- och skolkonton och konton med Avancerat skydd.</p></details>
+<label for="fmt">Skicka till</label><input id="fmt" type="text" maxlength="190" value="${esc(m.to.split(',').join(', '))}" autocapitalize="off" placeholder="Samma adress">
+<p class="hint" style="margin:8px 0 0">Flera adresser skiljs åt med komma.</p>
+<details ${gm?'':'open'}><summary>Annan mejlserver än Gmail</summary><div class="two"><div><label for="fmh">Server</label><input id="fmh" type="text" maxlength="60" value="${esc(m.host||'smtp.gmail.com')}" autocapitalize="off"></div><div><label for="fmr">Port (TLS)</label><input id="fmr" type="number" min="1" max="65535" value="${m.port||465}"></div></div></details>
+<p class="hint">Uppgifterna sparas okrypterat i gatewayen, och portalen använder HTTP. Använd gärna ett eget Gmail-konto för gatewayen.</p>`,
+()=>api('/api/mail/save',{on:$('#fmon',df).checked?1:0,user:val('fmu'),pass:val('fmp'),to:val('fmt'),host:val('fmh'),port:val('fmr')}),
+n?null:()=>api('/api/mail/del',{x:1}),()=>toast('Sparat. Skicka ett testmejl för att prova.'),'Ta bort mejlkontot och applösenordet från gatewayen?');
+}
+async function mailTest(b){
+const t=m=>{const e=$('#mst');if(e){e.hidden=false;e.textContent=m}};
+b.disabled=true;
+try{
+let r=await api('/api/mail/test',{x:1});if(!r.ok)return t(r.err);
+t('Skickar testmejl.');
+for(let i=0;i<60;i++){
+await new Promise(r=>setTimeout(r,1500));
+r=await api('/api/mail');
+if(!r.busy)return t(r.msg+(r.ok?' Titta i inkorgen, och i skräpposten om det inte syns.':''));
+}
+t('Mejlservern svarar inte. Försök igen om en stund.');
+}finally{b.disabled=false}
 }
 let curInp=-1;
 function inpDlg(d){
@@ -566,10 +769,10 @@ const sync=()=>{const m=val('fmode')!=0;$('#wt',df).hidden=m;$('#wo',df).hidden=
 $('#fmode',df).onchange=$('#fact',df).onchange=sync;sync();
 }
 function ruleDlg(x){
-const n=!x;x=x||{id:-1,en:1,inp:S.inp[0].id,ev:1,cond:0,dev:S.dev[0].id,act:1,lvl:15,revert:0};
+const n=!x;x=x||{id:-1,en:1,inp:S.smk.length?(S.inp.length?S.inp[0].id:200):S.inp[0].id,ev:1,cond:0,dev:S.dev[0].id,act:1,lvl:15,revert:0};
 openDlg(n?'Ny regel':'Ändra regel',`
-<div class="two"><div><label for="finp">När sändaren</label><select id="finp">${opts(S.inp.map(i=>[i.id,i.name]),x.inp)}</select></div>
-<div><label for="fev">gör detta</label><select id="fev">${opts([[1,'Slår på'],[0,'Slår av'],[2,'Används, av eller på']],x.ev)}</select></div></div>
+<div class="two"><div><label for="finp" id="lsrc">När sändaren</label><select id="finp">${opts(S.inp.map(i=>[i.id,i.name]).concat(S.smk.length?[[200,'Någon brandvarnare']]:[],S.smk.map(i=>[100+i.id,'Brandvarnare: '+i.name])),x.inp)}</select></div>
+<div id="wev"><label for="fev">gör detta</label><select id="fev">${opts([[1,'Slår på'],[0,'Slår av'],[2,'Används, av eller på']],x.ev)}</select></div></div>
 <div class="two"><div><label for="fdev">ska enheten</label><select id="fdev">${devOpts(x.dev)}</select></div>
 <div><label for="fact">göra detta</label><select id="fact">${opts([[1,'Tändas'],[0,'Släckas'],[3,'Växla'],[2,'Dimras till']],x.act)}</select></div></div>
 ${lvlField(x.lvl,x.act==2)}
@@ -579,6 +782,8 @@ ${lvlField(x.lvl,x.act==2)}
 ()=>api('/api/rule/save',{id:x.id,en:x.en,inp:val('finp'),ev:val('fev'),cond:val('fcond'),dev:val('fdev'),act:val('fact'),lvl:val('flvl'),revert:val('frev')||0}),
 n?null:()=>api('/api/rule/del',{id:x.id}),null,'Ta bort regeln?');
 $('#fact',df).onchange=()=>$('#lvlw',df).hidden=val('fact')!=2;
+const src=()=>{const b=+val('finp')>=100;$('#wev',df).hidden=b;$('#lsrc',df).textContent=b?'När larmet går från':'När sändaren'};
+$('#finp',df).onchange=src;src();
 }
 
 function userDlg(u){
@@ -614,6 +819,12 @@ if(a=='newsch')return schDlg();
 if(a=='schedit')return schDlg(S.sch.find(s=>s.id==id));
 if(a=='newrule')return ruleDlg();
 if(a=='ruleedit')return ruleDlg(S.rule.find(s=>s.id==id));
+if(a=='newsen')return senDlg();
+if(a=='senedit')return senDlg(S.sen.find(x=>x.id==id));
+if(a=='newsr')return srDlg();
+if(a=='sredit')return srDlg(S.srule.find(x=>x.id==id));
+if(a=='newsmk')return smkDlg();
+if(a=='smkedit')return smkDlg(S.smk.find(x=>x.id==id));
 if(a=='newinp')return inpDlg();
 if(a=='inpedit')return inpDlg(inp(id));
 if(a=='saveset'){const r=await api('/api/settings',{lat:$('#slat').value,lon:$('#slon').value,tz:$('#stz').value});return toast(r.ok?'Plats och tid sparade.':r.err)}
@@ -621,6 +832,8 @@ if(a=='savepw'){const r=await api('/api/password',{old:$('#po').value,new:$('#pn
 if(a=='logout'){await api('/api/logout',{x:1});return showLogin()}
 if(a=='reboot'){if(confirm('Starta om 433 Gateway?')){await api('/api/reboot',{x:1});toast('Startar om. Sidan laddas om strax.');setTimeout(()=>location.reload(),9000)}return}
 if(a=='savewifi'){const ss=$('#wss').value.trim();if(!ss)return toast('Ange nätverkets namn.');if(confirm('Gatewayen startar om och ansluter till '+ss+'. Fortsätta?')){const r=await api('/api/wifi',{ssid:ss,pass:$('#wpw').value});toast(r.ok?'Sparat. Gatewayen startar om.':r.err)}return}
+if(a=='mailset')return mailDlg();
+if(a=='mailtest')return mailTest(e.target);
 if(a=='radiotest')return radioDlg();
 if(a=='newuser')return userDlg();
 if(a=='useredit')return userDlg(S.users.find(u=>u.id==id));
@@ -633,6 +846,7 @@ if(a=='dim')return setDev(dev(id),1,+b.value);
 if(a=='fwfile')return fwCheck(b.files[0]);
 if(a=='theme'){const r=document.documentElement;b.value?r.dataset.theme=b.value:delete r.dataset.theme;try{b.value?localStorage.setItem('ngw-theme',b.value):localStorage.removeItem('ngw-theme')}catch(e){}return}
 if(a=='schen'){const s=S.sch.find(s=>s.id==id);s.en=b.checked?1:0;return api('/api/sch/save',s)}
+if(a=='sren'){const s=S.srule.find(s=>s.id==id);s.en=b.checked?1:0;return api('/api/srule/save',s)}
 if(a=='ruleen'){const s=S.rule.find(s=>s.id==id);s.en=b.checked?1:0;return api('/api/rule/save',s)}
 });
 // Läser versionsmärket ur en vald .bin-fil. Märket skrivs ihop av två delar så att

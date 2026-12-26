@@ -9,6 +9,10 @@
                       mottagning, parning, 25 färdiga Biltema-koder, AP-setup, användare med
                       enhetsbehörighet, scheman med soltider, automationer, uppdatering via
                       WiFi, felsökning av radion, fabriksåterställning med BOOT.
+    v1.01 2026-12-26  Temperatur- och fuktsensorer med protokollet Nexus-TH (Biltema art.nr 84-0815):
+                      lägg till, visning på Hem, Byt ID och regler på temperatur och luftfuktighet.
+                      Brandvarnare Biltema art.nr 21-8005: lägg till, larm med kvittering och regler.
+                      Brandvarnarna har förtur före allt annat. Mejl vid brandlarm via Gmail.
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
@@ -16,10 +20,16 @@
     Biltema fjärrströmbrytare 35-0136 (protokollet GT-9000). Portalen räknar fram en ny
     kod till varje enhet, eller spelar in en riktig fjärrkontrolls koder (se BILT_T).
 
+  Temperatur- och fuktsensorer med protokollet Nexus-TH tas emot (se NEXUS_BITS).
+
+  Brandvarnare Biltema 21-8005 tas emot på 433,30 MHz (se SMK_EVERY). Gatewayen sänder aldrig till dem.
+
   Utvecklad med:
     Nexa fjärrkontroll LYCT-705 (signalerna uppmätta med rtl_433)
     Nexa stickproppsmottagare MYCR-250
     Biltema fjärrströmbrytare 35-0136, fjärrkontroll och mottagare
+    Biltema temperatursensor art.nr 84-0815, extra sensor till 84-0812_14 (signalen uppmätt med rtl_433)
+    Biltema brandvarnare art.nr 21-8005 (signalen uppmätt med RTL-SDR)
 
   Kort:      Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 (Arduino-ESP32 core 3.x)
   Radio:     CC1101-modul, 433,92 MHz, asynkron OOK
@@ -46,6 +56,7 @@
 */
 #include <Arduino.h>
 #include <WiFi.h>
+#include <NetworkClientSecure.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -58,7 +69,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "1.0"
+#define FW_VERSION "1.01"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -117,7 +128,40 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define PROTO_NEXA    0
 #define PROTO_BILT    1
 
+// ---------- Nexus-TH, temperatur och luftfuktighet ----------
+// Uppmätt med rtl_433 på Biltema art.nr 84-0815: OOK, alla pulser ca 500 us.
+//   Mellanrum 1000 us = 0, 2000 us = 1, 4000 us = paketet slut
+// 36 bitar, högsta biten först: 8 ID, 1 batteri OK, 1 oanvänd, 2 kanal (0 = kanal 1),
+// 12 temperatur i tiondels grader med tecken, 4 ettor, 8 luftfuktighet i procent.
+// Paketet upprepas ca nio gånger, ungefär en gång i minuten. Sensorn slumpar ett nytt ID vid
+// varje batteribyte. Kontrollsumma saknas, därför krävs två likadana paket och rimliga värden.
+#define NEXUS_BITS    36
+
+// ---------- Biltema brandvarnare 21-8005 ----------
+// Uppmätt med RTL-SDR på två brandvarnare: 2-FSK på 433,30 MHz, 100 kbit/s. Efter växlande ettor och
+// nollor kommer 54 52 4E 49, fyra byte ID, ett kommando och en kontrollsumma (ID och kommando summerade).
+// Paketet upprepas var 1,5:e ms i 1,5 sekunder. Kommando 0x55 sänds av testknappen, 0x11 vid ihopkoppling.
+// Vilket kommando riktig rök ger är inte uppmätt, så allt utom ihopkoppling räknas som larm.
+// Radion lyssnar annars på 433,92 MHz och tittar därför in på 433,30 en kort stund flera gånger per
+// sekund. Det kostar högst ett paket av de andra protokollen, som alla upprepar sina.
+// Brandvarnarna har förtur. Tittarna görs av en egen uppgift (smkTask) med högre prioritet än loop(), så
+// att varken portalen, WiFi-sökning eller en uppdatering kan hindra dem. Bara en pågående sändning, högst
+// ca 0,5 s, får radion att vänta, och brandvarnarens sändning är tre gånger så lång.
+#define SMK_EVERY     300        // ms mellan tittarna, sändningen varar ca 1540 ms
+#define SMK_LISTEN    4000       // us per titt, drygt två paket
+#define SMK_LEN       7          // byte efter synkordet: 49, ID, kommando, summa
+#define SMK_PAIR      0x11
+#define SMK_QUIET     30000UL    // ms tystnad innan en ny sändning räknas som ett nytt larm
+#define MAX_SMK       8
+#define SMK_LOG       8          // senast hörda, till "Lägg till brandvarnare"
+#define INP_SMK       100        // Rule.inp: 100 + plats = en viss brandvarnare
+#define INP_SMK_ANY   200        // Rule.inp: vilken tillagd brandvarnare som helst
+
 // ---------- Gränser ----------
+#define MAX_SEN   8
+#define MAX_SRULE 16
+#define SR_SILENT 1800000UL      // ms: en regel som ska återgå gör det om sensorn är tyst så här länge
+#define SEN_LOG   12             // senast hörda sensorer, även grannars, till "Lägg till sensor"
 #define MAX_DEV   32
 #define MAX_SCH   32
 #define MAX_INP   16
@@ -135,7 +179,19 @@ struct User    { uint8_t used, admin, all, rsv; char name[24]; uint8_t salt[16];
 struct Session { uint8_t used, user, rsv[2]; uint8_t token[16]; };
 struct Config  { uint32_t magic; char ssid[33]; char pass[65]; char tz[48]; float lat, lon; };
 struct Sha256  { uint32_t h[8]; uint8_t buf[64]; uint32_t len; uint64_t total; };
-struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts; };   // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar)
+struct Sensor  { uint8_t used, code, ch, rsv; char name[32]; };   // code: sensorns slumpade ID, ch: 0-3
+// Sensorregel: what 0 temperatur, 1 fukt; dir 0 över, 1 under; gränserna i tiondelar (grader eller procent).
+// back: gör motsatsen när värdet har passerat blim. active sparas, så att en omstart inte tappar en fläkt som går.
+struct SenRule { uint8_t used, en, sen, what, dir, dev, act, lvl, back, active, rsv[2]; int16_t lim, blim; };
+struct Reading { uint8_t ok, code, ch, batt, hum; int8_t rssi; int16_t temp; uint32_t at; };   // temp i tiondels grader, hum 0 = saknas
+struct Smoke    { uint8_t used, rsv[3]; uint32_t code; char name[32]; };
+struct SmokeAl  { uint8_t on, cmd, rsv[2]; uint32_t at; };   // okvitterat larm, sparas. at: klockslag, 0 = okänt
+struct SmokeLog { uint8_t ok, cmd; uint32_t code, at; };
+struct MailCfg  { uint8_t on, rsv; uint16_t port; char host[64], user[72], pass[64], to[200]; };   // to: adresser med komma emellan
+struct MailPend { uint8_t on, cmd, rsv[2]; uint32_t at; char name[32]; };   // brandlarm som ska mejlas, sparas
+struct MailJob  { MailCfg c; MailPend p; int slot, res; uint32_t gen; char msg[120]; };   // slot -1 = testmejl
+struct SmkHit  { uint32_t code; uint8_t cmd; };
+struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts, dev; };   // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar)
 
 static Device  dev[MAX_DEV];
 static Codes   cod[MAX_DEV];               // Biltema-koder, samma index som dev
@@ -146,6 +202,24 @@ static Rule    rule[MAX_RULE];
 static User    users[MAX_USER];
 static Session sess[MAX_SESS];
 static Config  cfg;
+static Sensor  sen[MAX_SEN];
+static Reading senVal[MAX_SEN];            // senaste mätningen, sparas inte över omstart
+static SenRule srule[MAX_SRULE];
+static Smoke    smk[MAX_SMK];
+static SmokeAl  smkAl[MAX_SMK];
+static MailCfg  mailCfg;
+static MailPend mailP[MAX_SMK];
+static MailJob  mailJob;                   // ägs av mailTask medan mailState är 1
+static volatile uint8_t mailState = 0;     // 0 ledig, 1 skickar, 2 klar
+static uint8_t  mailSt[MAX_SMK], mailTries[MAX_SMK];   // mailSt: 0 inget, 1 på väg, 2 skickat, 3 nytt försök väntar, 4 gav upp
+static uint32_t mailNext[MAX_SMK], mailGen[MAX_SMK], mailAt[MAX_SMK], mailMsgAt = 0;
+static bool     mailTest = false, mailOk = false;
+static char     mailMsg[120] = "";
+static uint32_t smkSeen[MAX_SMK];          // millis när den senast hördes, 0 = aldrig
+static SmokeLog smkLog[SMK_LOG];
+static uint32_t dbgSmkFrames = 0, dbgSmkBad = 0, dbgSmkPeakAt = 0;   // bad: synkord hört men fel innehåll
+static int      dbgSmkPeak = -138;         // starkaste signal på 433,30 MHz de senaste 30 s, dBm
+static Reading senLog[SEN_LOG];            // allt som hörts, en rad per ID och kanal
 
 static WebServer   server(80);
 static DNSServer   dns;
@@ -154,7 +228,7 @@ static Preferences prefs;
 static bool     apMode = false, radioOk = false, rmtOk = false;
 static uint32_t apSince = 0, rebootAt = 0, bootDownSince = 0;
 static uint32_t txLedUntil = 0, rxLedUntil = 0;
-static uint32_t txSeq = 0, rxSeq = 0;
+static uint32_t txSeq = 0, rxSeq = 0, rxSeqSen = 0;   // rxSeqSen: sensorer, skilt från rxSeq som "Lyssna" väntar på
 static uint32_t rxLastCode = 0; static uint8_t rxLastUnit = 0, rxLastOn = 0;
 #define BLOG 8
 static uint32_t bLog[BLOG], bSeq = 0;      // senast hörda Biltema-koder, till inspelningen i portalen
@@ -180,6 +254,11 @@ static char     otaVer[16], prevFw[16];
 
 #define TXQ 64                             // fler platser än enheter, så att "Släck allt" får plats
 static TxCmd   txq[TXQ]; static uint8_t txHead = 0, txTail = 0;
+static TxCmd   alq[TXQ]; static uint8_t alHead = 0, alTail = 0;   // larmreglernas kommandon, sänds alltid först
+static bool    alarmTx = false;            // sant medan en larmregel körs: kommandon läggs i alq
+static SemaphoreHandle_t radioMx = nullptr;   // en i taget använder radion: loop() eller smkTask
+static QueueHandle_t     smkQ = nullptr;      // brandvarnare som smkTask har hört
+struct RadioLock { RadioLock() { if (radioMx) xSemaphoreTakeRecursive(radioMx, portMAX_DELAY); } ~RadioLock() { if (radioMx) xSemaphoreGiveRecursive(radioMx); } };
 
 // Delas med avbrottsrutinen
 static volatile bool     txBusy = false;
@@ -187,8 +266,10 @@ static volatile bool     rxReady = false;
 static volatile uint32_t rxRaw = 0;
 static volatile bool     bReady = false;   // Biltema-paket
 static volatile uint32_t bRaw = 0;
+static volatile bool     nReady = false;   // Nexus-paket
+static volatile uint64_t nRaw = 0;
 // Räknare till "Testa mottagning": flanker på GDO2, startpulser och hela paket per protokoll
-static volatile uint32_t dbgEdges = 0, dbgNexaSync = 0, dbgNexaFrames = 0, dbgBiltSync = 0, dbgBiltFrames = 0;
+static volatile uint32_t dbgEdges = 0, dbgNexaSync = 0, dbgNexaFrames = 0, dbgBiltSync = 0, dbgBiltFrames = 0, dbgNexusFrames = 0;
 static uint32_t dbgEps = 0;
 // Råinspelning: pulslängder från GDO2. capState: 0 vila, 1 väntar på signal, 2 spelar in, 3 klar, 4 ingen signal kom
 #define CAP_N 400
@@ -211,6 +292,12 @@ static void saveInp()  { prefs.putBytes("inp",  inp,   sizeof(inp)); }
 static void saveRule() { prefs.putBytes("rule", rule,  sizeof(rule)); }
 static void saveUsr()  { prefs.putBytes("usr",  users, sizeof(users)); }
 static void saveSes()  { prefs.putBytes("ses",  sess,  sizeof(sess)); }
+static void saveSen()  { prefs.putBytes("sen",  sen,   sizeof(sen)); }
+static void saveSRule() { prefs.putBytes("srule", srule, sizeof(srule)); }
+static void saveSmk()  { prefs.putBytes("smk",  smk,   sizeof(smk)); }
+static void saveSmkAl() { prefs.putBytes("smka", smkAl, sizeof(smkAl)); }
+static void saveMail()  { prefs.putBytes("mail",  &mailCfg, sizeof(mailCfg)); }
+static void saveMailP() { prefs.putBytes("mailp", mailP, sizeof(mailP)); }
 static void saveCfg()  { prefs.putBytes("cfg",  &cfg,  sizeof(cfg)); }
 
 static void loadAll() {
@@ -218,7 +305,11 @@ static void loadAll() {
   loadBlob("inp", inp, sizeof(inp));     loadBlob("rule", rule, sizeof(rule));
   loadBlob("usr", users, sizeof(users)); loadBlob("ses", sess, sizeof(sess));
   loadBlob("cfg", &cfg, sizeof(cfg));     loadBlob("cod", cod, sizeof(cod));
-  loadBlob("bpu", &biltUsed, sizeof(biltUsed));
+  loadBlob("bpu", &biltUsed, sizeof(biltUsed)); loadBlob("sen", sen, sizeof(sen));
+  loadBlob("srule", srule, sizeof(srule));
+  loadBlob("smk", smk, sizeof(smk));     loadBlob("smka", smkAl, sizeof(smkAl));
+  loadBlob("mail", &mailCfg, sizeof(mailCfg)); loadBlob("mailp", mailP, sizeof(mailP));
+  for (int i = 0; i < MAX_SMK; i++) if (mailP[i].on) mailSt[i] = 1;
   if (cfg.magic != CFG_MAGIC) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.magic = CFG_MAGIC;
@@ -303,6 +394,22 @@ static const uint8_t CC_INIT[][2] = {
   {0x2C, 0x81}, {0x2D, 0x35}, {0x2E, 0x09},   // TEST2..0
 };
 
+// Avvikande register för brandvarnarna: 2-FSK på 433,301 MHz, 100 kbit/s, ca 38 kHz deviation, 232 kHz
+// bandbredd, synkord 52 4E, sju byte till FIFO. Övriga värden är datablads/SmartRF-värden för 100 kbit/s.
+static const uint8_t CC_SMK[][2] = {
+  {0x00, 0x2E},                               // GDO2 högohmig, så att avkodarna för 433,92 inte störs
+  {0x04, 0x52}, {0x05, 0x4E},                 // synkord
+  {0x06, SMK_LEN}, {0x07, 0x00}, {0x08, 0x00},// fast längd, ingen CRC, FIFO
+  {0x0B, 0x08}, {0x0D, 0x10}, {0x0E, 0xAA}, {0x0F, 0x59},
+  {0x10, 0x7B}, {0x11, 0xF8}, {0x12, 0x02}, {0x15, 0x44},
+  {0x17, 0x0C},                               // stanna i mottagning efter ett paket
+  {0x19, 0x1D}, {0x1A, 0x1D}, {0x1B, 0xC7}, {0x1C, 0x00}, {0x1D, 0xB2}, {0x21, 0xB6}, {0x23, 0xEA},
+};
+static void ccOokRegs() {
+  for (size_t i = 0; i < sizeof(CC_INIT) / 2; i++) ccWrite(CC_INIT[i][0], CC_INIT[i][1]);
+  ccWrite(0x1A, 0x6C);                         // BSCFG, kretsens grundvärde
+}
+
 static bool radioInit() {
   pinMode(PIN_CSN, OUTPUT); digitalWrite(PIN_CSN, HIGH);
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);
@@ -312,7 +419,7 @@ static bool radioInit() {
   ccStrobe(CC_SRES); delay(2);
   uint8_t ver = ccStatus(0x31);                // VERSION, normalt 0x14 eller 0x04
   if (ver == 0x00 || ver == 0xFF) return false;
-  for (size_t i = 0; i < sizeof(CC_INIT) / 2; i++) ccWrite(CC_INIT[i][0], CC_INIT[i][1]);
+  ccOokRegs();
   ccSelect(); SPI.transfer(0x3E | 0x40); SPI.transfer(0x00); SPI.transfer(0xC0); ccDeselect();  // PATABLE: av / +10 dBm
   ccGoto(CC_SRX);
   return true;
@@ -364,46 +471,62 @@ static void radioTx(const TxCmd &c) {
   // Biltema-paketen har ingen paus emellan, så alla tolv läggs i en buffert och går ut i ett svep.
   // Annars hamnar programmets fördröjning mellan två anrop mitt i pulståget.
   if (bilt) for (uint8_t r = 0; r < BILT_REPEATS; r++) memcpy(biltBuf + r * n, f, n * sizeof(rmt_data_t));
+  bool was = txBusy;                                     // sant under en uppdatering, ska då förbli det
   txBusy = true;
-  gpio_intr_disable((gpio_num_t)PIN_GDO2);               // brusflanker från mottagaren ska inte störa tidhållningen
   digitalWrite(PIN_LED_TX, HIGH);
-  if (radioOk) { ccGoto(CC_STX); delay(1); }
   for (uint8_t b = 0; b < c.bursts; b++) {
+    {
+    RadioLock lk;                                        // släpps mellan omgångarna, så att brandvarnarna hörs
+    gpio_intr_disable((gpio_num_t)PIN_GDO2);             // brusflanker från mottagaren ska inte störa tidhållningen
+    if (radioOk) { ccGoto(CC_STX); delay(1); }
     if (bilt) { sendFrame(biltBuf, n * BILT_REPEATS); delay(12); }   // tystnad efter sista paketet, som fjärren
     else for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
-    if (b + 1 < c.bursts) delay(250);
+    if (radioOk) ccGoto(CC_SRX);
+    gpio_intr_enable((gpio_num_t)PIN_GDO2);
+    }
+    if (b + 1 < c.bursts) { delay(250); if (smkQ && uxQueueMessagesWaiting(smkQ)) break; }   // larm avbryter en parning
   }
-  if (radioOk) ccGoto(CC_SRX);
-  gpio_intr_enable((gpio_num_t)PIN_GDO2);
-  txBusy = false;
+  txBusy = was;
   txSeq++;
   txLedUntil = millis() + 60;
 }
 
-static void queueTx(uint32_t code, uint8_t unit, uint8_t kind, uint8_t level, uint8_t bursts) {
+static void queueTx(uint32_t code, uint8_t unit, uint8_t kind, uint8_t level, uint8_t bursts, uint8_t dv = 0xFF) {
+  if (alarmTx) {
+    uint8_t nx = (alHead + 1) % TXQ;
+    if (nx == alTail) return;
+    alq[alHead] = {code, unit, kind, level, bursts, dv}; alHead = nx;
+    // ett äldre kommando till samma enhet får inte sändas efteråt och ta tillbaka larmregelns läge
+    for (uint8_t i = txTail; i != txHead; i = (i + 1) % TXQ) if (dv != 0xFF && txq[i].dev == dv) txq[i].bursts = 0;
+    return;
+  }
   uint8_t nx = (txHead + 1) % TXQ;
   if (nx == txTail) return;                              // kön full
-  txq[txHead] = {code, unit, kind, level, bursts};
+  txq[txHead] = {code, unit, kind, level, bursts, dv};
   txHead = nx;
+}
+static void processAlarmTx() {
+  while (alTail != alHead) { TxCmd c = alq[alTail]; alTail = (alTail + 1) % TXQ; radioTx(c); }
 }
 static void processTx() {
   if (txTail == txHead || bootDownSince) return;
   TxCmd c = txq[txTail];
   txTail = (txTail + 1) % TXQ;
-  radioTx(c);
+  if (c.bursts) radioTx(c);
 }
 
 // =====================================================================
-//  Mottagning, Nexa och Biltema (avbrott på GDO2)
+//  Mottagning, Nexa, Biltema och Nexus (avbrott på GDO2)
 // =====================================================================
 static void IRAM_ATTR rxIsr() {
   static uint32_t last = 0, val = 0, hi = 0, bval = 0;
   static uint8_t  count = 0, prevW = 0, bcount = 0;
   static bool     sync = false, highOk = false, bsync = false;
+  static uint64_t nval = 0; static uint8_t ncount = 0;
   uint32_t now = micros();
   uint32_t dur = now - last;
   last = now;
-  if (txBusy) { sync = false; bsync = false; return; }
+  if (txBusy) { sync = false; bsync = false; ncount = 0; return; }
   dbgEdges++;
   if (capState == 2) {                                   // råinspelning: längden på perioden som just tog slut
     if (capN == 0) capFirstHigh = !gpio_get_level((gpio_num_t)PIN_GDO2);
@@ -426,6 +549,15 @@ static void IRAM_ATTR rxIsr() {
     else bsync = false;
     if (bsync && bcount == 24) { bsync = false; dbgBiltFrames++; if (!bReady) { bRaw = bval; bReady = true; } }
   }
+  // Nexus: kort puls, sedan avgör mellanrummet. Räkningen stannar på 37, så att ett för långt paket ratas.
+  if (hi > 250 && hi < 800 && dur > 700 && dur < 5000) {
+    if (dur < 1450)      { nval <<= 1; if (ncount <= NEXUS_BITS) ncount++; }
+    else if (dur < 2700) { nval = (nval << 1) | 1; if (ncount <= NEXUS_BITS) ncount++; }
+    else {
+      if (dur > 3200 && ncount == NEXUS_BITS) { dbgNexusFrames++; if (!nReady) { nRaw = nval & 0xFFFFFFFFFULL; nReady = true; } }
+      ncount = 0; nval = 0;
+    }
+  } else { ncount = 0; nval = 0; }
   // Nexa
   if (!highOk) { sync = false; return; }
   if (dur > 2200 && dur < 3300) { sync = true; count = 0; val = 0; dbgNexaSync++; return; }   // start
@@ -459,12 +591,12 @@ static void devSet(int i, bool on, int level) {
   if (d.proto == PROTO_BILT) {
     uint32_t c = biltPick(i, on);
     if (!c) return;                                      // ingen kod inspelad för det kommandot
-    d.on = on ? 1 : 0; queueTx(c, 0, 3, 0, 1);
+    d.on = on ? 1 : 0; queueTx(c, 0, 3, 0, 1, i);
     devDirty = true; devDirtyAt = millis();
     return;
   }
-  if (level >= 0 && d.type == 1) { d.level = level & 15; d.on = 1; queueTx(d.code, d.unit, 2, d.level, 1); }
-  else { d.on = on ? 1 : 0; queueTx(d.code, d.unit, d.on, 0, 1); }
+  if (level >= 0 && d.type == 1) { d.level = level & 15; d.on = 1; queueTx(d.code, d.unit, 2, d.level, 1, i); }
+  else { d.on = on ? 1 : 0; queueTx(d.code, d.unit, d.on, 0, 1, i); }
   devDirty = true; devDirtyAt = millis();
 }
 static void applyAct(uint8_t id, uint8_t act, uint8_t lvl) {
@@ -531,6 +663,214 @@ static void fireInput(int i, bool on) {
     revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
   }
 }
+// =====================================================================
+//  Mejl vid brandlarm (SMTP med TLS)
+// =====================================================================
+// Ett larm läggs i mailP och sparas, så att det skickas även om WiFi är nere eller gatewayen startar om.
+// Själva utskicket görs i en egen uppgift med låg prioritet, så att det aldrig fördröjer lyssningen,
+// larmreglerna eller portalen. Uppgiften läser bara mailJob; resten sköts i handleMail().
+static String b64(const char *s, size_t n, bool wrap = false) {
+  static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  String o; o.reserve(n * 4 / 3 + 8);
+  for (size_t i = 0; i < n; i += 3) {
+    if (wrap && i && i % 57 == 0) o += "\r\n";
+    uint32_t v = (uint32_t)(uint8_t)s[i] << 16 | (i + 1 < n ? (uint32_t)(uint8_t)s[i + 1] << 8 : 0) | (i + 2 < n ? (uint8_t)s[i + 2] : 0);
+    o += T[v >> 18]; o += T[(v >> 12) & 63]; o += i + 1 < n ? T[(v >> 6) & 63] : '='; o += i + 2 < n ? T[v & 63] : '=';
+  }
+  return o;
+}
+// Skickar en rad (om den inte är tom) och läser svaret. Ger svarskoden, 0 om servern inte svarade.
+static int smtpCmd(NetworkClientSecure &c, const String &line) {
+  if (line.length()) { String l = line + "\r\n"; if (c.write((const uint8_t *)l.c_str(), l.length()) != l.length()) return 0; }
+  char b[5] = ""; uint8_t n = 0; uint32_t t0 = millis();
+  while (millis() - t0 < 15000) {
+    int ch = c.available() ? c.read() : -1;
+    if (ch < 0) { if (!c.connected()) return 0; delay(5); continue; }
+    if (ch == '\n') { if (n >= 3 && b[3] != '-') { b[3] = 0; return atoi(b); } n = 0; b[3] = 0; continue; }   // "250-" = fler rader följer
+    if (n < 4) b[n++] = (char)ch;
+  }
+  return 0;
+}
+// Ger 0 = skickat, 1 = tillfälligt fel, 2 = fel som kräver att inställningarna ändras.
+static int mailSend(const MailCfg &m, const String &subj, const String &body, bool urgent, char *msg, size_t cap) {
+  NetworkClientSecure c;
+  c.useBuiltinCACertBundle();                            // servern måste ha ett giltigt certifikat
+  c.setHandshakeTimeout(20);
+  auto fail = [&](int r, const char *t, int code) { if (code) snprintf(msg, cap, "%.*s (svar %d).", (int)strlen(t) - 1, t, code); else strlcpy(msg, t, cap); c.stop(); return r; };
+  if (!c.connect(m.host, m.port, 10000)) return fail(1, "Fick ingen säker kontakt med mejlservern.", 0);
+  int r = smtpCmd(c, "");
+  if (r != 220) return fail(1, "Mejlservern svarade inte som väntat.", r);
+  if ((r = smtpCmd(c, "EHLO [127.0.0.1]")) != 250) return fail(1, "Mejlservern svarade inte som väntat.", r);
+  char a[sizeof(m.user) + sizeof(m.pass) + 2]; size_t ul = strlen(m.user), pl = strlen(m.pass);
+  a[0] = 0; memcpy(a + 1, m.user, ul); a[1 + ul] = 0; memcpy(a + 2 + ul, m.pass, pl);
+  r = smtpCmd(c, "AUTH PLAIN " + b64(a, ul + pl + 2));
+  if (r == 534 || r == 535) return fail(2, "Mejlkontot godkände inte adressen eller applösenordet.", r);
+  if (r != 235) return fail(1, "Inloggningen på mejlkontot misslyckades.", r);
+  if ((r = smtpCmd(c, String("MAIL FROM:<") + m.user + ">")) != 250) return fail(r >= 500 ? 2 : 1, "Avsändaren godkändes inte.", r);
+  int ok = 0, bad = 0; String to = m.to, hdr;
+  for (int p = 0; p <= (int)to.length();) {
+    int e = to.indexOf(',', p); if (e < 0) e = to.length();
+    String one = to.substring(p, e); p = e + 1;
+    if (!one.length()) continue;
+    r = smtpCmd(c, "RCPT TO:<" + one + ">");
+    if (r == 250 || r == 251) ok++; else bad++;
+    if (hdr.length()) hdr += ", ";
+    hdr += "<" + one + ">";
+  }
+  if (!ok) return fail(r >= 500 ? 2 : 1, "Ingen mottagare godkändes.", r);
+  if ((r = smtpCmd(c, "DATA")) != 354) return fail(1, "Mejlet togs inte emot.", r);
+  char id[20]; snprintf(id, sizeof(id), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+  String o = String("From: \"433 Gateway\" <") + m.user + ">\r\nTo: " + hdr + "\r\nSubject: =?UTF-8?B?" + b64(subj.c_str(), subj.length()) + "?=\r\n";
+  o += String("Message-ID: <") + id + "@433-gateway.local>\r\n";
+  if (timeValid()) { time_t n = time(nullptr); struct tm t; gmtime_r(&n, &t); char d[40]; strftime(d, sizeof(d), "%a, %d %b %Y %H:%M:%S +0000", &t); o += String("Date: ") + d + "\r\n"; }
+  if (urgent) o += "X-Priority: 1\r\nImportance: high\r\n";
+  o += "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + b64(body.c_str(), body.length(), true) + "\r\n.";
+  if ((r = smtpCmd(c, o)) != 250) return fail(r >= 500 ? 2 : 1, "Mejlet togs inte emot.", r);
+  c.write((const uint8_t *)"QUIT\r\n", 6); c.stop();
+  if (bad) snprintf(msg, cap, "Mejlet skickades, men %d mottagare godkändes inte.", bad); else strlcpy(msg, "Mejlet skickades.", cap);
+  return 0;
+}
+static void mailTask(void *) {
+  {
+    String subj, body;
+    if (mailJob.slot < 0) { subj = "Testmejl från 433 Gateway"; body = "Mejlfunktionen fungerar. När en brandvarnare larmar får du ett mejl med ämnet \"Brandlarm - \" och brandvarnarens namn.\r\n"; }
+    else {
+      char t[40] = "okänt klockslag";
+      if (mailJob.p.at) { time_t n = mailJob.p.at; struct tm x; localtime_r(&n, &x); strftime(t, sizeof(t), "%Y-%m-%d kl. %H:%M:%S", &x); }
+      subj = String("Brandlarm - ") + mailJob.p.name;
+      body = String("Brandvarnaren ") + mailJob.p.name + " har larmat.\r\n\r\nTid: " + t + "\r\n\r\nRing 112 om det brinner.\r\n\r\n"
+             "Gatewayen kan inte skilja ett tryck på testknappen från ett riktigt larm.\r\nKvittera i portalen: http://433-gateway.local\r\n";
+    }
+    mailJob.res = mailSend(mailJob.c, subj, body, mailJob.slot >= 0, mailJob.msg, sizeof(mailJob.msg));
+  }
+  mailState = 2;
+  vTaskDelete(nullptr);
+}
+static void queueMail(int i, uint8_t cmd) {
+  if (!mailCfg.on) { mailSt[i] = 0; return; }
+  MailPend &p = mailP[i];
+  p.on = 1; p.cmd = cmd; p.at = timeValid() ? (uint32_t)time(nullptr) : 0; strlcpy(p.name, smk[i].name, sizeof(p.name));
+  mailGen[i]++; mailTries[i] = 0; mailNext[i] = millis(); mailSt[i] = 1; mailAt[i] = millis();
+  saveMailP();
+}
+static void handleMail() {
+  uint32_t now = millis();
+  if (mailState == 2) {
+    int s = mailJob.slot;
+    strlcpy(mailMsg, mailJob.msg, sizeof(mailMsg)); mailOk = mailJob.res == 0; mailMsgAt = now | 1;
+    if (s < 0) mailTest = false;
+    else if (mailP[s].on && mailGen[s] == mailJob.gen) {  // annars har ett nytt larm kommit under tiden
+      if (mailTries[s] < 255) mailTries[s]++;
+      if (mailOk || mailTries[s] >= 100) { mailP[s].on = 0; saveMailP(); mailSt[s] = mailOk ? 2 : 4; }
+      else {
+        static const uint16_t W[] = { 5, 15, 30, 60, 60 };                   // sekunder till nästa försök
+        mailNext[s] = now + 1000UL * (mailJob.res == 2 ? 900 : mailTries[s] <= 5 ? W[mailTries[s] - 1] : 300);
+        mailSt[s] = 3;
+      }
+    }
+    mailState = 0;
+  }
+  if (mailState || WiFi.status() != WL_CONNECTED) return;
+  int s = -2;
+  if (mailCfg.on) for (int i = 0; i < MAX_SMK && s < 0; i++) if (mailP[i].on && (int32_t)(now - mailNext[i]) >= 0) s = i;
+  if (s < 0) { if (!mailTest) return; s = -1; }
+  mailJob.slot = s; mailJob.c = mailCfg; mailJob.res = 1; mailJob.msg[0] = 0;
+  if (s >= 0) { mailJob.p = mailP[s]; mailJob.gen = mailGen[s]; }
+  mailState = 1;
+  if (xTaskCreate(mailTask, "mail", 12288, nullptr, 1, nullptr) != pdPASS) { strlcpy(mailJob.msg, "Minnet räckte inte till för att skicka.", sizeof(mailJob.msg)); mailState = 2; }
+}
+
+// ----- Brandvarnare -----
+static bool smokeDecode(const uint8_t *b, uint32_t &code, uint8_t &cmd) {
+  if (b[0] != 0x49 || (uint8_t)(b[1] + b[2] + b[3] + b[4] + b[5]) != b[6]) return false;
+  code = (uint32_t)b[1] << 24 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 8 | b[4]; cmd = b[5];
+  return code != 0;
+}
+static void smokeRules(int i) {
+  alarmTx = true;
+  for (int r = 0; r < MAX_RULE; r++) {
+    Rule &x = rule[r];
+    if (!x.used || !x.en || (x.inp != INP_SMK + i && x.inp != INP_SMK_ANY)) continue;
+    int dk = isDark();
+    if ((x.cond == 1 && dk == 0) || (x.cond == 2 && dk == 1)) continue;
+    applyAct(x.dev, x.act, x.lvl);
+    revertAt[r] = x.revert ? (millis() + (uint32_t)x.revert * 60000UL) | 1 : 0;
+  }
+  alarmTx = false;
+}
+static void onSmoke(uint32_t code, uint8_t cmd) {
+  uint32_t now = millis() | 1;
+  dbgSmkFrames++; rxSeqSen++; rxLedUntil = now + 120;
+  int k = -1;
+  for (int i = 0; i < SMK_LOG && k < 0; i++) if (smkLog[i].ok && smkLog[i].code == code) k = i;
+  for (int i = 0; i < SMK_LOG && k < 0; i++) if (!smkLog[i].ok) k = i;
+  if (k < 0) { k = 0; for (int i = 1; i < SMK_LOG; i++) if (now - smkLog[i].at > now - smkLog[k].at) k = i; }
+  smkLog[k].ok = 1; smkLog[k].code = code; smkLog[k].cmd = cmd; smkLog[k].at = now;
+  for (int i = 0; i < MAX_SMK; i++) {
+    if (!smk[i].used || smk[i].code != code || cmd == SMK_PAIR) continue;
+    bool fresh = !smkSeen[i] || now - smkSeen[i] > SMK_QUIET;
+    smkSeen[i] = now;
+    if (!fresh) continue;                                // samma larm, sändningen upprepas
+    // ett mejl per larm, och en påminnelse om det larmar igen efter tio minuter utan att någon har kvitterat
+    if (!smkAl[i].on || now - mailAt[i] > 600000) queueMail(i, cmd);
+    if (!smkAl[i].on) {
+      smkAl[i].on = 1; smkAl[i].cmd = cmd; smkAl[i].at = timeValid() ? (uint32_t)time(nullptr) : 0;
+      saveSmkAl();
+    }
+    smokeRules(i);
+  }
+}
+// En titt på 433,30 MHz: byt register, lyssna drygt två paket och gå tillbaka.
+static void smokePeek() {
+  RadioLock lk;
+  uint32_t now = millis();
+  gpio_intr_disable((gpio_num_t)PIN_GDO2);
+  ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE);
+  for (size_t i = 0; i < sizeof(CC_SMK) / 2; i++) ccWrite(CC_SMK[i][0], CC_SMK[i][1]);
+  uint32_t code = 0; uint8_t cmd = 0; bool hit = false; int peak = -138;
+  if (ccGoto(CC_SRX)) {
+    uint32_t t0 = micros();
+    while (!hit && micros() - t0 < SMK_LISTEN) {
+      uint8_t rs = ccStatus(0x34);                       // RSSI
+      int dbm = (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74;
+      if (dbm > peak && micros() - t0 > 500) peak = dbm; // först när mätningen har stabiliserats
+      uint8_t n = ccStatus(0x3B);                        // RXBYTES
+      if (n & 0x80) { ccGoto(CC_SRX); continue; }        // FIFO full
+      if (n < SMK_LEN || ccStatus(0x3B) < SMK_LEN) { delayMicroseconds(60); continue; }
+      uint8_t b[SMK_LEN];
+      ccSelect(); SPI.transfer(0xFF); for (int i = 0; i < SMK_LEN; i++) b[i] = SPI.transfer(0); ccDeselect();
+      hit = smokeDecode(b, code, cmd);
+      if (!hit && b[0] == 0x49) dbgSmkBad++;
+    }
+  }
+  ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE);
+  ccOokRegs();
+  ccGoto(CC_SRX);
+  gpio_intr_enable((gpio_num_t)PIN_GDO2);
+  if (peak >= dbgSmkPeak || now - dbgSmkPeakAt > 30000) { dbgSmkPeak = peak; dbgSmkPeakAt = now; }
+  if (hit) { SmkHit h = {code, cmd}; xQueueSend(smkQ, &h, 0); }
+}
+static void smkTask(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(SMK_EVERY));
+    for (int i = 0; i < 40 && capState == 2; i++) vTaskDelay(pdMS_TO_TICKS(20));   // råinspelning får högst 0,8 s
+    smokePeek();
+  }
+}
+// Tar hand om det smkTask har hört. Anropas i loop() och i allt som håller loop() upptagen en längre stund.
+static void handleSmoke() {
+  SmkHit h;
+  while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) onSmoke(h.code, h.cmd);
+  handleMail();                                          // startar bara utskicket, det går i bakgrunden
+  processAlarmTx();
+}
+static void smokeInit() {
+  if (!radioOk) return;
+  radioMx = xSemaphoreCreateRecursiveMutex();
+  smkQ = xQueueCreate(16, sizeof(SmkHit));
+  if (radioMx && smkQ) xTaskCreate(smkTask, "smoke", 4096, nullptr, 3, nullptr);
+}
+
 // Biltema 35-0136 använder GT-9000 version 1 (känt från FHEM-modulen SD_GT och pilights quigg_gt9000.c,
 // som ger samma koder). Version 2 har andra tabeller och gäller fjärr-ID som börjar på 0, 4, 8 eller C;
 // den stöds inte här, och portalen ger därför bara ut ID som börjar på 3. Koden är sex halvbytes:
@@ -582,6 +922,75 @@ static void onBilt(uint32_t code) {
   if (on < 0) return;
   for (int i = 0; i < MAX_INP; i++)                      // knappen Alla gäller fjärrens alla knappar
     if (inp[i].used && inp[i].proto == PROTO_BILT && inp[i].code == sys && (unit == BILT_ALL || inp[i].unit == unit)) fireInput(i, on == 1);
+}
+// Tolkar ett Nexus-paket. Ger false om den fasta fyran ettor saknas eller värdena är orimliga.
+static bool nexusDecode(uint64_t raw, Reading &m) {
+  if (((raw >> 8) & 15) != 15) return false;
+  int t = (int)((raw >> 12) & 0xFFF); if (t & 0x800) t -= 0x1000;
+  uint8_t h = raw & 0xFF;
+  if (t < -400 || t > 700 || h > 100) return false;
+  m.ok = 1; m.code = (raw >> 28) & 0xFF; m.batt = (raw >> 27) & 1; m.ch = (raw >> 24) & 3;
+  m.temp = t; m.hum = h; m.rssi = 0; m.at = 0;
+  return true;
+}
+// ----- Sensorregler -----
+static void srEnd(SenRule &x) {                          // villkoret gäller inte längre
+  x.active = 0;
+  if (x.back) applyAct(x.dev, x.act == 0 ? 1 : 0, 0);
+}
+// Kör sensorns regler på en ny mätning. En regel slår till en gång när gränsen passeras och är sedan
+// aktiv tills värdet har gått tillbaka. Avståndet mellan gränserna hindrar att enheten slår av och på.
+static void senRules(int s, const Reading &m) {
+  bool dirty = false;
+  for (int r = 0; r < MAX_SRULE; r++) {
+    SenRule &x = srule[r];
+    if (!x.used || !x.en || x.sen != s || (x.what && !m.hum)) continue;      // fukt 0 = sensorn saknar fuktmätning
+    int sg = x.dir ? -1 : 1, v = sg * (x.what ? m.hum * 10 : m.temp), lim = sg * x.lim;
+    int end = x.back ? sg * x.blim : lim - (x.what ? 20 : 5);                // utan återgång: 2 % eller 0,5 grader
+    if (!x.active && v > lim) { x.active = 1; dirty = true; applyAct(x.dev, x.act, x.lvl); }
+    else if (x.active && v < end) { srEnd(x); dirty = true; }
+  }
+  if (dirty) saveSRule();
+}
+// Tystnar sensorn (batteri slut, nytt ID) ska en fläkt eller ett element inte stå på i onödan.
+static void handleSenRules() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (now - last < 10000) return;
+  last = now;
+  bool dirty = false;
+  for (int r = 0; r < MAX_SRULE; r++) {
+    SenRule &x = srule[r];
+    if (!x.used || !x.en || !x.active || !x.back || x.sen >= MAX_SEN) continue;
+    if (now - (senVal[x.sen].ok ? senVal[x.sen].at : 0) > SR_SILENT) { srEnd(x); dirty = true; }
+  }
+  if (dirty) saveSRule();
+}
+static int radioRssi();
+static void onNexus(uint64_t raw) {
+  Reading m;
+  if (!nexusDecode(raw, m)) return;
+  int rs = -128;                                         // sändningen pågår än: högsta värdet är pulserna
+  for (int i = 0; i < 12; i++) { int v = radioRssi(); if (v > rs) rs = v; delayMicroseconds(250); }
+  m.rssi = constrain(rs, -128, 0); m.at = millis();
+  rxSeqSen++; rxLedUntil = m.at + 120;
+  int k = -1;                                            // samma sensor, annars tom plats, annars den äldsta
+  for (int i = 0; i < SEN_LOG && k < 0; i++) if (senLog[i].ok && senLog[i].code == m.code && senLog[i].ch == m.ch) k = i;
+  for (int i = 0; i < SEN_LOG && k < 0; i++) if (!senLog[i].ok) k = i;
+  if (k < 0) { k = 0; for (int i = 1; i < SEN_LOG; i++) if (m.at - senLog[i].at > m.at - senLog[k].at) k = i; }
+  senLog[k] = m;
+  for (int i = 0; i < MAX_SEN; i++) if (sen[i].used && sen[i].code == m.code && sen[i].ch == m.ch) { senVal[i] = m; senRules(i, m); }
+}
+static void handleNexus() {
+  static uint64_t last = 0, evt = 0; static uint32_t lastAt = 0, evtAt = 0;
+  if (!nReady) return;
+  uint64_t c = nRaw; nReady = false;
+  uint32_t now = millis();
+  if (c == last && now - lastAt < 400) {                 // kräver två likadana paket i rad
+    if (c == evt && now - evtAt < 800) evtAt = now;      // samma sändning
+    else { evt = c; evtAt = now; onNexus(c); }
+  }
+  last = c; lastAt = now;
 }
 static void handleRx() {
   static uint32_t lastRaw = 0, lastRawAt = 0, lastEvt = 0, lastEvtAt = 0;
@@ -757,6 +1166,9 @@ static void hRoot() {
   server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, "text/html", apMode ? SETUP_HTML : APP_HTML);
 }
+static void readingJson(String &o, const Reading &m) {
+  o += ",\"t\":"; o += (int)m.temp; o += ",\"h\":"; o += m.hum; o += ",\"b\":"; o += m.batt;
+}
 static void hState() {
   int u = need(false); if (u < 0) return;
   bool adm = users[u].admin;
@@ -782,9 +1194,30 @@ static void hState() {
   o += "\",\"set\":\""; if (tok && sunSet >= 0) hm(o, sunSet);
   o += "\"},\"radio\":"; o += radioOk ? "true" : "false";
   o += ",\"lat\":"; o += String(cfg.lat, 4); o += ",\"lon\":"; o += String(cfg.lon, 4);
+  o += ",\"mail\":"; o += mailCfg.on; o += ",\"mailTo\":"; jStr(o, mailCfg.to);
   o += ",\"tz\":"; jStr(o, cfg.tz);
-  o += ",\"rxSeq\":"; o += rxSeq; o += ",\"txSeq\":"; o += txSeq;
-  o += ",\"dev\":["; bool first = true;
+  o += ",\"rxSeq\":"; o += rxSeq + rxSeqSen; o += ",\"txSeq\":"; o += txSeq;
+  o += ",\"sen\":["; bool first = true;
+  for (int i = 0; i < MAX_SEN; i++) {                    // alla inloggade får se mätvärdena
+    if (!sen[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, sen[i].name);
+    if (adm) { o += ",\"code\":"; o += sen[i].code; o += ",\"ch\":"; o += sen[i].ch; }
+    o += ",\"age\":"; o += senVal[i].ok ? (int)((millis() - senVal[i].at) / 1000) : -1;
+    readingJson(o, senVal[i]); o += '}';
+  }
+  o += "],\"smk\":["; first = true;
+  for (int i = 0; i < MAX_SMK; i++) {                    // larm visas för alla inloggade
+    if (!smk[i].used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, smk[i].name);
+    if (adm) { char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smk[i].code); o += ",\"code\":\""; o += h; o += "\""; }
+    o += ",\"age\":"; o += smkSeen[i] ? (int)((millis() - smkSeen[i]) / 1000) : -1;
+    o += ",\"al\":"; o += smkAl[i].on; o += ",\"cmd\":"; o += smkAl[i].cmd; o += ",\"at\":"; o += smkAl[i].at; o += ",\"ml\":"; o += mailSt[i]; o += '}';
+  }
+  o += "],\"dev\":["; first = true;
   for (int i = 0; i < MAX_DEV; i++) {
     if (!dev[i].used || !mayUse(u, i)) continue;
     if (!first) o += ',';
@@ -823,6 +1256,17 @@ static void hState() {
     o += "{\"id\":"; o += i; o += ",\"en\":"; o += rule[i].en; o += ",\"inp\":"; o += rule[i].inp;
     o += ",\"ev\":"; o += rule[i].ev; o += ",\"cond\":"; o += rule[i].cond; o += ",\"dev\":"; o += rule[i].dev;
     o += ",\"act\":"; o += rule[i].act; o += ",\"lvl\":"; o += rule[i].lvl; o += ",\"revert\":"; o += rule[i].revert; o += '}';
+  }
+  o += "],\"srule\":["; first = true;
+  for (int i = 0; adm && i < MAX_SRULE; i++) {
+    const SenRule &x = srule[i];
+    if (!x.used) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"id\":"; o += i; o += ",\"en\":"; o += x.en; o += ",\"sen\":"; o += x.sen;
+    o += ",\"what\":"; o += x.what; o += ",\"dir\":"; o += x.dir; o += ",\"lim\":"; o += (int)x.lim;
+    o += ",\"dev\":"; o += x.dev; o += ",\"act\":"; o += x.act; o += ",\"lvl\":"; o += x.lvl;
+    o += ",\"back\":"; o += x.back; o += ",\"blim\":"; o += (int)x.blim; o += ",\"active\":"; o += x.active; o += '}';
   }
   o += "],\"users\":["; first = true;
   for (int i = 0; adm && i < MAX_USER; i++) {
@@ -938,7 +1382,8 @@ static void hDevDel() {
   for (int i = 0; i < MAX_USER; i++) users[i].devs &= ~(1UL << id);      // en ny enhet på samma plats ärver inga rättigheter
   for (int i = 0; i < MAX_SCH; i++) if (sch[i].used && sch[i].dev == id) sch[i].used = 0;
   for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && rule[i].dev == id) { rule[i].used = 0; revertAt[i] = 0; }
-  saveDev(); saveSch(); saveRule(); saveUsr();
+  for (int i = 0; i < MAX_SRULE; i++) if (srule[i].used && srule[i].dev == id) srule[i].used = 0;
+  saveDev(); saveSch(); saveRule(); saveSRule(); saveUsr();
   sendOk();
 }
 static void hDevPair() {
@@ -1005,10 +1450,193 @@ static void hInpDel() {
   for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && rule[i].inp == id) { rule[i].used = 0; revertAt[i] = 0; }
   saveInp(); saveRule(); sendOk();
 }
+// Sensorer som hörts de senaste fem minuterna, även de som inte är tillagda
+static void hSenHeard() {
+  if (need(true) < 0) return;
+  uint32_t now = millis();
+  String o = "{\"heard\":["; bool first = true;
+  for (int i = 0; i < SEN_LOG; i++) {
+    if (!senLog[i].ok || now - senLog[i].at > 300000) continue;
+    if (!first) o += ',';
+    first = false;
+    o += "{\"code\":"; o += senLog[i].code; o += ",\"ch\":"; o += senLog[i].ch; o += ",\"rssi\":"; o += (int)senLog[i].rssi;
+    o += ",\"age\":"; o += (int)((now - senLog[i].at) / 1000); readingJson(o, senLog[i]); o += '}';
+  }
+  o += "]}";
+  sendJson(200, o);
+}
+// Ny sensor, nytt namn eller Byt ID. Vid Byt ID behålls platsen och namnet.
+static void hSenSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1), code = argInt("code", -1), ch = argInt("ch", -1);
+  if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
+  if (code < 0 || code > 255 || ch < 0 || ch > 3) { sendErr("Välj en sensor i listan."); return; }
+  for (int i = 0; i < MAX_SEN; i++)
+    if (i != id && sen[i].used && sen[i].code == code && sen[i].ch == ch) { sendErr("Sensorn är redan tillagd."); return; }
+  if (id < 0) { for (int i = 0; i < MAX_SEN; i++) if (!sen[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sensorer."); return; } memset(&sen[id], 0, sizeof(Sensor)); }
+  else if (id >= MAX_SEN || !sen[id].used) { sendErr("Sensorn finns inte."); return; }
+  Sensor &x = sen[id];
+  if (!x.used || x.code != code || x.ch != ch) {         // nytt ID: börja med det som redan har hörts
+    memset(&senVal[id], 0, sizeof(Reading));
+    for (int i = 0; i < SEN_LOG; i++) if (senLog[i].ok && senLog[i].code == code && senLog[i].ch == ch) senVal[id] = senLog[i];
+  }
+  x.used = 1; x.code = code; x.ch = ch; setName(x.name, sizeof(x.name), server.arg("name"));
+  saveSen(); sendOk();
+}
+static void hSenDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_SEN) { sendErr("Sensorn finns inte."); return; }
+  sen[id].used = 0; memset(&senVal[id], 0, sizeof(Reading));
+  for (int i = 0; i < MAX_SRULE; i++) if (srule[i].used && srule[i].sen == id) srule[i].used = 0;
+  saveSen(); saveSRule(); sendOk();
+}
+static void hSRuleSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1), s = argInt("sen", -1), d = argInt("dev", -1);
+  if (s < 0 || s >= MAX_SEN || !sen[s].used) { sendErr("Välj en sensor."); return; }
+  if (d < 0 || d >= MAX_DEV || !dev[d].used) { sendErr("Välj en enhet."); return; }
+  SenRule n; memset(&n, 0, sizeof(n));
+  n.used = 1; n.en = argInt("en", 1) ? 1 : 0; n.sen = s; n.dev = d;
+  n.what = argInt("what", 0) ? 1 : 0; n.dir = argInt("dir", 0) ? 1 : 0; n.back = argInt("back", 0) ? 1 : 0;
+  n.act = constrain(argInt("act", 1), 0, 2); n.lvl = constrain(argInt("lvl", 15), 0, 15);
+  int lo = n.what ? 0 : -400, hi = n.what ? 1000 : 700, lim = argInt("lim", 9999), blim = argInt("blim", 9999);
+  if (lim < lo || lim > hi || (n.back && (blim < lo || blim > hi))) { sendErr(n.what ? "Luftfuktigheten ska vara 0 till 100 %." : "Temperaturen ska vara -40 till 70 grader."); return; }
+  if (n.back && (n.dir ? blim - lim : lim - blim) < (n.what ? 10 : 5)) {
+    sendErr(n.dir ? "Gränsen för återgång måste vara högre än den första gränsen." : "Gränsen för återgång måste vara lägre än den första gränsen."); return;
+  }
+  n.lim = lim; n.blim = n.back ? blim : lim;
+  if (id < 0) { for (int i = 0; i < MAX_SRULE; i++) if (!srule[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sensorregler."); return; } }
+  else if (id >= MAX_SRULE || !srule[id].used) { sendErr("Regeln finns inte."); return; }
+  else {                                                 // ändrad gräns: en pågående regel fortsätter vara aktiv
+    const SenRule &o = srule[id];
+    if (o.sen == n.sen && o.what == n.what && o.dir == n.dir && o.dev == n.dev && o.act == n.act) n.active = o.active;
+  }
+  srule[id] = n;
+  saveSRule(); sendOk();
+}
+static void hSRuleDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id >= 0 && id < MAX_SRULE) { srule[id].used = 0; saveSRule(); }
+  sendOk();
+}
+// ----- Brandvarnare -----
+static void hSmkHeard() {
+  if (need(true) < 0) return;
+  uint32_t now = millis();
+  String o = "{\"heard\":["; bool first = true;
+  for (int i = 0; i < SMK_LOG; i++) {
+    if (!smkLog[i].ok || now - smkLog[i].at > 600000) continue;
+    if (!first) o += ',';
+    first = false;
+    char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smkLog[i].code);
+    o += "{\"code\":\""; o += h; o += "\",\"cmd\":"; o += smkLog[i].cmd; o += ",\"age\":"; o += (int)((now - smkLog[i].at) / 1000); o += '}';
+  }
+  o += "]}";
+  sendJson(200, o);
+}
+static void hSmkSave() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  uint32_t code = strtoul(server.arg("code").c_str(), nullptr, 16);
+  if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
+  if (!code) { sendErr("Tryck på brandvarnarens testknapp och välj den i listan."); return; }
+  for (int i = 0; i < MAX_SMK; i++) if (i != id && smk[i].used && smk[i].code == code) { sendErr("Brandvarnaren är redan tillagd."); return; }
+  if (id < 0) { for (int i = 0; i < MAX_SMK; i++) if (!smk[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler brandvarnare."); return; } memset(&smk[id], 0, sizeof(Smoke)); }
+  else if (id >= MAX_SMK || !smk[id].used) { sendErr("Brandvarnaren finns inte."); return; }
+  Smoke &x = smk[id];
+  if (!x.used || x.code != code) {                       // testet som användes för att lägga till ska inte larma
+    smkSeen[id] = 0; memset(&smkAl[id], 0, sizeof(SmokeAl)); saveSmkAl();
+    for (int i = 0; i < SMK_LOG; i++) if (smkLog[i].ok && smkLog[i].code == code) smkSeen[id] = smkLog[i].at;
+  }
+  x.used = 1; x.code = code; setName(x.name, sizeof(x.name), server.arg("name"));
+  saveSmk(); sendOk();
+}
+static void hSmkDel() {
+  if (need(true) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_SMK) { sendErr("Brandvarnaren finns inte."); return; }
+  if (mailP[id].on) { mailP[id].on = 0; saveMailP(); }
+  mailSt[id] = 0;
+  smk[id].used = 0; smkSeen[id] = 0; memset(&smkAl[id], 0, sizeof(SmokeAl));
+  bool any = false; for (int i = 0; i < MAX_SMK; i++) if (smk[i].used) any = true;
+  for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && (rule[i].inp == INP_SMK + id || (!any && rule[i].inp == INP_SMK_ANY))) { rule[i].used = 0; revertAt[i] = 0; }
+  saveSmk(); saveSmkAl(); saveRule(); sendOk();
+}
+static void hSmkAck() {                                  // alla inloggade får kvittera
+  if (need(false) < 0) return;
+  int id = argInt("id", -1);
+  if (id < 0 || id >= MAX_SMK || !smk[id].used) { sendErr("Brandvarnaren finns inte."); return; }
+  if (smkAl[id].on) { memset(&smkAl[id], 0, sizeof(SmokeAl)); saveSmkAl(); }
+  sendOk();
+}
+// ----- Mejl vid brandlarm. Applösenordet lämnas aldrig ut, bara om det finns ett. -----
+static void hMailGet() {
+  if (need(true) < 0) return;
+  String o = "{\"on\":"; o += mailCfg.on; o += ",\"has\":"; o += mailCfg.pass[0] ? 1 : 0;
+  o += ",\"user\":"; jStr(o, mailCfg.user); o += ",\"to\":"; jStr(o, mailCfg.to);
+  o += ",\"host\":"; jStr(o, mailCfg.host); o += ",\"port\":"; o += mailCfg.port;
+  o += ",\"busy\":"; o += (mailTest || mailState) ? 1 : 0; o += ",\"ok\":"; o += mailOk ? 1 : 0;
+  o += ",\"msg\":"; jStr(o, mailMsg); o += ",\"age\":"; o += mailMsgAt ? (int)((millis() - mailMsgAt) / 1000) : -1; o += '}';
+  sendJson(200, o);
+}
+static bool mailAddrOk(const String &a) {
+  int at = a.indexOf('@');
+  if (at < 1 || at != a.lastIndexOf('@') || at >= (int)a.length() - 3 || a.indexOf('.', at) < 0) return false;
+  for (size_t i = 0; i < a.length(); i++) { uint8_t c = a[i]; if (c <= ' ' || c > 126 || strchr("<>,;:\"\\()[]", c)) return false; }
+  return true;
+}
+static void hMailSave() {
+  if (need(true) < 0) return;
+  MailCfg m = mailCfg;
+  String u = server.arg("user"), h = server.arg("host"), pw = server.arg("pass"), in = server.arg("to"), to;
+  u.trim(); h.trim(); if (!h.length()) h = "smtp.gmail.com";
+  int port = argInt("port", 465);
+  if (!mailAddrOk(u) || u.length() >= sizeof(m.user)) { sendErr("Ange en giltig mejladress att skicka från."); return; }
+  if (h.length() >= sizeof(m.host) || port < 1 || port > 65535) { sendErr("Ogiltig mejlserver."); return; }
+  for (size_t i = 0; i < h.length(); i++) if (!isalnum((uint8_t)h[i]) && h[i] != '.' && h[i] != '-') { sendErr("Ogiltig mejlserver."); return; }
+  if (h.endsWith("gmail.com")) pw.replace(" ", "");      // Google visar applösenordet i fyra grupper
+  if (pw.length() >= sizeof(m.pass)) { sendErr("Lösenordet är för långt."); return; }
+  if (h == "smtp.gmail.com" && pw.length() && pw.length() != 16) { sendErr("Ett applösenord från Google har 16 bokstäver. Ditt vanliga lösenord fungerar inte."); return; }
+  // ett sparat lösenord får inte följa med till ett annat konto eller en annan server
+  if (!pw.length() && (!m.pass[0] || u != m.user || h != m.host || port != m.port)) { sendErr("Ange applösenordet."); return; }
+  in.replace(";", ","); in.replace("\n", ","); in.replace(" ", ","); in.replace("\r", "");
+  for (int p = 0; p <= (int)in.length();) {
+    int e = in.indexOf(',', p); if (e < 0) e = in.length();
+    String one = in.substring(p, e); p = e + 1;
+    if (!one.length()) continue;
+    if (!mailAddrOk(one)) { sendErr("En av mottagarnas adresser är ogiltig."); return; }
+    if (to.length()) to += ',';
+    to += one;
+  }
+  if (!to.length()) to = u;
+  if (to.length() >= sizeof(m.to)) { sendErr("För många mottagare."); return; }
+  strlcpy(m.user, u.c_str(), sizeof(m.user)); strlcpy(m.host, h.c_str(), sizeof(m.host)); strlcpy(m.to, to.c_str(), sizeof(m.to));
+  if (pw.length()) strlcpy(m.pass, pw.c_str(), sizeof(m.pass));
+  m.port = port; m.on = argInt("on", 1) ? 1 : 0;
+  mailCfg = m;
+  if (!m.on) { memset(mailP, 0, sizeof(mailP)); memset(mailSt, 0, sizeof(mailSt)); saveMailP(); }
+  for (int i = 0; i < MAX_SMK; i++) mailNext[i] = millis();                   // prova väntande mejl direkt med de nya uppgifterna
+  saveMail(); sendOk();
+}
+static void hMailDel() {
+  if (need(true) < 0) return;
+  memset(&mailCfg, 0, sizeof(mailCfg)); memset(mailP, 0, sizeof(mailP)); memset(mailSt, 0, sizeof(mailSt)); mailMsgAt = 0; mailMsg[0] = 0; mailTest = false;
+  saveMail(); saveMailP(); sendOk();
+}
+static void hMailTest() {
+  if (need(true) < 0) return;
+  if (!mailCfg.pass[0]) { sendErr("Ställ in ett mejlkonto först."); return; }
+  if (WiFi.status() != WL_CONNECTED) { sendErr("Gatewayen är inte ansluten till WiFi."); return; }
+  mailTest = true; sendOk();
+}
 static void hRuleSave() {
   if (need(true) < 0) return;
   int id = argInt("id", -1), i = argInt("inp", -1), d = argInt("dev", -1);
-  if (i < 0 || i >= MAX_INP || !inp[i].used) { sendErr("Välj en sändare."); return; }
+  bool okSmk = false;                                    // en brandvarnare kan starta regeln i stället för en sändare
+  for (int k = 0; k < MAX_SMK; k++) if (smk[k].used && (i == INP_SMK + k || i == INP_SMK_ANY)) okSmk = true;
+  if (!okSmk && (i < 0 || i >= MAX_INP || !inp[i].used)) { sendErr("Välj en sändare."); return; }
   if (d < 0 || d >= MAX_DEV || !dev[d].used) { sendErr("Välj en enhet."); return; }
   if (id < 0) { for (int k = 0; k < MAX_RULE; k++) if (!rule[k].used) { id = k; break; } if (id < 0) { sendErr("Det går inte att lägga till fler regler."); return; } }
   else if (id >= MAX_RULE) { sendErr("Regeln finns inte."); return; }
@@ -1034,7 +1662,7 @@ static void hRx() {
   o += "]}";
   sendJson(200, o);
 }
-static int radioRssi() { uint8_t rs = ccStatus(0x34); return (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74; }
+static int radioRssi() { RadioLock lk; uint8_t rs = ccStatus(0x34); return (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74; }
 // Råinspelning. POST startar: mäter grundnivån och väntar sedan på att signalstyrkan stiger 15 dB.
 static void hCapStart() {
   if (need(true) < 0) return;
@@ -1068,7 +1696,7 @@ static void hCap() {
 static void hRadio() {
   if (need(true) < 0) return;
   uint8_t ver = 0, st = 0xFF, rs = 0;
-  if (radioOk) { ver = ccStatus(0x31); st = ccState(); rs = ccStatus(0x34); }   // VERSION, MARCSTATE, RSSI
+  if (radioOk) { RadioLock lk; ver = ccStatus(0x31); st = ccState(); rs = ccStatus(0x34); }   // VERSION, MARCSTATE, RSSI
   int dbm = (rs >= 128 ? (int)rs - 256 : (int)rs) / 2 - 74;
   String o = "{\"ok\":"; o += radioOk ? "true" : "false";
   o += ",\"ver\":"; o += ver; o += ",\"state\":"; o += st; o += ",\"rssi\":"; o += dbm;
@@ -1076,6 +1704,8 @@ static void hRadio() {
   o += ",\"eps\":"; o += dbgEps; o += ",\"edges\":"; o += (uint32_t)dbgEdges;
   o += ",\"ns\":"; o += (uint32_t)dbgNexaSync; o += ",\"nf\":"; o += (uint32_t)dbgNexaFrames;
   o += ",\"bs\":"; o += (uint32_t)dbgBiltSync; o += ",\"bf\":"; o += (uint32_t)dbgBiltFrames;
+  o += ",\"xf\":"; o += (uint32_t)dbgNexusFrames;
+  o += ",\"sf\":"; o += dbgSmkFrames; o += ",\"sb\":"; o += dbgSmkBad; o += ",\"sp\":"; o += dbgSmkPeak;
   o += ",\"rxSeq\":"; o += rxSeq; o += ",\"bseq\":"; o += bSeq;
   o += ",\"rmt\":"; o += rmtOk ? "true" : "false"; o += ",\"txSeq\":"; o += txSeq; o += '}';
   sendJson(200, o);
@@ -1177,6 +1807,7 @@ static void hOtaUpload() {
       } else if (c == ';' || otaVerLen >= sizeof(otaVer) - 1) { otaVer[otaVerLen] = 0; otaVerDone = true; }
       else otaVer[otaVerLen++] = c;
     }
+    handleSmoke();                                                         // larm går före uppdateringen
     if (Update.write(up.buf, up.currentSize) != up.currentSize) otaStarted = false;
   } else if (up.status == UPLOAD_FILE_END) {
     if (!otaAuth || !otaStarted) return;
@@ -1191,7 +1822,9 @@ static void hOtaUpload() {
 static void hScan() {
   if (!apMode && need(true) < 0) return;
   String o = "{\"configured\":"; o += users[0].used ? "true" : "false"; o += ",\"nets\":[";
-  int n = WiFi.scanNetworks();
+  WiFi.scanNetworks(true);                               // i bakgrunden, så att ett larm hanteras under tiden
+  uint32_t t0 = millis(); int n;
+  while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && millis() - t0 < 15000) { handleSmoke(); delay(10); }
   bool first = true;
   for (int i = 0; i < n && i < 24; i++) {
     String ss = WiFi.SSID(i);
@@ -1251,8 +1884,21 @@ static void webInit() {
   server.on("/api/sch/del", HTTP_POST, hSchDel);
   server.on("/api/inp/save", HTTP_POST, hInpSave);
   server.on("/api/inp/del", HTTP_POST, hInpDel);
+  server.on("/api/sen/heard", HTTP_GET, hSenHeard);
+  server.on("/api/sen/save", HTTP_POST, hSenSave);
+  server.on("/api/sen/del", HTTP_POST, hSenDel);
+  server.on("/api/srule/save", HTTP_POST, hSRuleSave);
+  server.on("/api/srule/del", HTTP_POST, hSRuleDel);
+  server.on("/api/smk/heard", HTTP_GET, hSmkHeard);
+  server.on("/api/smk/save", HTTP_POST, hSmkSave);
+  server.on("/api/smk/del", HTTP_POST, hSmkDel);
+  server.on("/api/smk/ack", HTTP_POST, hSmkAck);
   server.on("/api/rule/save", HTTP_POST, hRuleSave);
   server.on("/api/rule/del", HTTP_POST, hRuleDel);
+  server.on("/api/mail", HTTP_GET, hMailGet);
+  server.on("/api/mail/save", HTTP_POST, hMailSave);
+  server.on("/api/mail/del", HTTP_POST, hMailDel);
+  server.on("/api/mail/test", HTTP_POST, hMailTest);
   server.on("/api/settings", HTTP_POST, hSettings);
   server.on("/api/password", HTTP_POST, hPassword);
   server.on("/api/user/save", HTTP_POST, hUserSave);
@@ -1303,7 +1949,7 @@ static void startWifi() {
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 45000) {
       digitalWrite(PIN_LED_RX, (millis() / 250) & 1);                             // grön blink: ansluter
-      pollBoot();
+      pollBoot(); handleSmoke();
       delay(20);
     }
     digitalWrite(PIN_LED_RX, LOW);
@@ -1334,6 +1980,7 @@ void setup() {
   rmtOk = rmtInit(PIN_GDO0, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_2, 1000000);
   attachInterrupt(digitalPinToInterrupt(PIN_GDO2), rxIsr, CHANGE);
   Serial.printf("\n433 Gateway v%s (%s), radio %s\n", FW_VERSION, FW_BUILD, radioOk ? "OK" : "saknas");
+  smokeInit();                                           // före WiFi, så att larm hörs medan gatewayen ansluter
   startWifi();
   webInit();
   if (apMode) Serial.println("AP-lage: anslut till WiFi-natet " AP_SSID " och oppna http://192.168.4.1");
@@ -1341,10 +1988,13 @@ void setup() {
 }
 
 void loop() {
+  handleSmoke();                                         // brandvarnarna först
   server.handleClient();
   if (apMode) dns.processNextRequest();
   pollBoot();
   handleRx();
+  handleNexus();
+  handleSenRules();
   handleCap();
   processTx();
   handleSchedules();
@@ -1352,7 +2002,7 @@ void loop() {
   handleLeds();
   uint32_t now = millis();
   static uint32_t rxChk = 0;                             // radion ska alltid stå i mottagning när den inte sänder
-  if (radioOk && now - rxChk >= 2000) { rxChk = now; if (ccState() != CC_ST_RX) ccGoto(CC_SRX); }
+  if (radioOk && now - rxChk >= 2000) { rxChk = now; RadioLock lk; if (ccState() != CC_ST_RX) ccGoto(CC_SRX); }
   static uint32_t epsAt = 0, epsLast = 0;
   if (now - epsAt >= 1000) { uint32_t e = dbgEdges; dbgEps = (uint32_t)((uint64_t)(e - epsLast) * 1000 / (now - epsAt)); epsLast = e; epsAt = now; }
   if (devDirty && now - devDirtyAt > 30000) saveDev();                            // spara lägen först när det varit lugnt en stund
