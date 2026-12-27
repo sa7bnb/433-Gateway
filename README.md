@@ -3,6 +3,7 @@
 > [!WARNING]
 > **Under uppbyggnad.**
 > Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Gatewayen hör också Biltemas brandvarnare. Använd den aldrig som enda brandlarm.
+> Frekvensjusteringen i v1.02 är hittills bara provad i simulering.
 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
@@ -40,7 +41,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 
 ## Innehåll
 
-- [Funktioner](#funktioner-i-v101)
+- [Funktioner](#funktioner-i-v102)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
 - [Första start](#första-start)
@@ -48,6 +49,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - [Brandvarnare](#brandvarnare)
 - [Mejl vid brandlarm](#mejl-vid-brandlarm)
 - [Temperatursensorer](#temperatursensorer)
+- [Frekvensjustering](#frekvensjustering)
 - [Lysdioder](#lysdioder)
 - [Fabriksåterställning](#fabriksåterställning)
 - [Uppdatera firmware via WiFi](#uppdatera-firmware-via-wifi)
@@ -67,7 +69,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
 | `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v1.01
+## Funktioner i v1.02
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -80,6 +82,7 @@ Den här sidan är den korta versionen: vad som behövs för att bygga, flasha o
 - Sensorregler: en enhet styrs av temperatur eller luftfuktighet, till exempel en fläkt som startar över 65 % och stannar under 60 %.
 - Brandvarnare Biltema art.nr 21-8005: eget namn på varje, larm överst i portalen tills någon kvitterar, och regler som till exempel tänder lampor.
 - Mejl vid brandlarm via Gmail, med ämnet "Brandlarm - " och brandvarnarens namn.
+- Frekvensjustering: varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens mäts när den läggs till. Mottagaren ställs in efter de uppmätta, och uttagen styrs på fjärrkontrollens frekvens.
 - Användare: en administratör och upp till fem vanliga användare. Administratören väljer vilka enheter varje användare får styra.
 - Inloggning som ligger kvar i webbläsaren i ett år.
 - Första start som öppen åtkomstpunkt med sökning efter WiFi-nät.
@@ -140,7 +143,7 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 
 ## Bygga och flasha
 
-1. Installera Arduino IDE och ESP32-kärnan från Espressif. v1.01 är byggd med version 4.0.0.
+1. Installera Arduino IDE och ESP32-kärnan från Espressif. v1.01 är byggd med version 4.0.0. v1.02 kräver version 3.3.12 eller senare.
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
@@ -171,7 +174,7 @@ Om gatewayen inte kommer in på nätverket inom 45 sekunder startar den åtkomst
 4. Sätt mottagaren i inlärningsläge. På de flesta mottagare håller man in en knapp tills lampan blinkar. Mottagare utan knapp är i inlärningsläge några sekunder efter att de fått ström.
 5. Tryck **Para**. Mottagaren bekräftar genom att slå till och från.
 
-Vill du i stället att gatewayen ska använda samma kod som en fjärrkontroll som redan är parad väljer du **Kopiera från fjärrkontroll** och trycker på fjärrkontrollens knapp. Då behövs ingen ny parning.
+Vill du i stället att gatewayen ska använda samma kod som en fjärrkontroll som redan är parad väljer du **Kopiera från fjärrkontroll** och trycker på fjärrkontrollens knapp. Då behövs ingen ny parning. Håll in knappen ett par sekunder, så mäts även fjärrkontrollens frekvens.
 
 ### Lägga till en Biltema-enhet
 
@@ -205,7 +208,7 @@ Under **Scheman** väljer du enhet, händelse (tänd, släck eller dimra), tidpu
 
 ### Automationer
 
-Lägg först till en **sändare** under Automationer: ge den ett namn och tryck på fjärrkontrollens knapp eller utlös sensorn när gatewayen lyssnar. Skapa sedan en **regel** som säger vad som ska hända när sändaren slår på eller av. En knapp med På och Av är en enda sändare: lägg upp den en gång och gör en regel för Slår på och en för Slår av. Sändaren kan vara en fjärrkontroll eller sensor för Nexa eller en knapp på Biltemas fjärrkontroll 35-0136.
+Lägg först till en **sändare** under Automationer: ge den ett namn och tryck på fjärrkontrollens knapp eller utlös sensorn när gatewayen lyssnar. Håll in knappen ett par sekunder, så mäts även frekvensen. Skapa sedan en **regel** som säger vad som ska hända när sändaren slår på eller av. En knapp med På och Av är en enda sändare: lägg upp den en gång och gör en regel för Slår på och en för Slår av. Sändaren kan vara en fjärrkontroll eller sensor för Nexa eller en knapp på Biltemas fjärrkontroll 35-0136.
 
 Exempel: när rörelsevakten i hallen slår på, tänd hallampan, bara när det är mörkt ute, och släck den igen efter fem minuter.
 
@@ -229,13 +232,13 @@ Protokollet är uppmätt på två brandvarnare: 2-FSK på 433,30 MHz, 100 kbit/s
 | 1 byte | Kommando: 55 = testknapp, 11 = ihopkoppling |
 | 1 byte | Kontrollsumma: ID och kommando summerade |
 
-Vilket kommando som sänds vid riktig rök är inte uppmätt. Gatewayen räknar därför allt utom ihopkoppling som larm. Radion byter till 433,30 MHz i några millisekunder, ungefär tre gånger per sekund, och lyssnar på 433,92 MHz däremellan.
+Vilket kommando som sänds vid riktig rök är inte uppmätt. Gatewayen räknar därför allt utom ihopkoppling som larm. Radion byter till 433,30 MHz i några millisekunder, ungefär tre gånger per sekund, och lyssnar på 433,92 MHz däremellan. Båda frekvenserna justeras efter det som är uppmätt, se [Frekvensjustering](#frekvensjustering).
 
 Brandvarnarna har förtur före allt annat:
 
 - Lyssningen fortsätter medan portalen används, vid WiFi-sökning, vid uppdatering och medan gatewayen ansluter till WiFi vid start. En vanlig sändning tar ca en halv sekund, och brandvarnarens varar tre gånger så länge.
 - Larmreglernas kommandon sänds före alla andra som väntar, och äldre kommandon till samma enhet stryks.
-- Ett larm avbryter en pågående parning.
+- Ett larm avbryter en pågående parning eller frekvensmätning.
 - Scheman, sensorregler och fjärrkontroller kan fortfarande ändra enheten efter att larmregeln har körts.
 
 ### Mejl vid brandlarm
@@ -288,6 +291,26 @@ Protokollet är uppmätt med rtl_433 (Nexus-TH): OOK på 433,92 MHz, pulser på 
 
 Kontrollsumma saknas. Gatewayen kräver därför två likadana paket i rad och rimliga värden.
 
+### Frekvensjustering
+
+Enkla sändare ligger ofta en bit från den frekvens de är märkta med. Från v1.02 mäter gatewayen därför varje sändares verkliga frekvens när du lägger till den. Det som redan var tillagt i en äldre version mäts när det hörs.
+
+| Enhet | Så mäts den |
+|---|---|
+| Fjärrkontroll, Nexa eller Biltema | Håll in knappen ett par sekunder medan portalen lyssnar. Ett kort tryck på en Nexa räcker inte |
+| Temperatursensor | Automatiskt när den sänder, ungefär en gång i minuten |
+| Brandvarnare | Håll in testknappen tills den larmar |
+| Uttag och andra mottagare | Går inte att mäta, eftersom de inte sänder. De antas ha samma frekvens som fjärrkontrollen |
+
+Den uppmätta frekvensen visas när du öppnar enheten, sändaren, sensorn eller brandvarnaren för att ändra den. **Mät om** glömmer värdet, och nästa sändning mäts på nytt.
+
+- **Mottagning:** gatewayen kan inte veta vem som sänder härnäst. Radion ställs därför mitt emellan de uppmätta sändarna. När alla är uppmätta minskas bandbredden från 325 kHz till som lägst 203 kHz, vilket teoretiskt ger upp till 2 dB bättre känslighet.
+- **Sändning:** har enheten samma kod som en uppmätt fjärrkontroll används den fjärrkontrollens frekvens. Annars används medelvärdet av de uppmätta fjärrkontrollerna i samma system, Nexa eller Biltema. Är ingen uppmätt sänder gatewayen på 433,92 MHz.
+- **Nya enheter:** medan portalen lyssnar efter en ny enhet används grundfrekvensen och full bandbredd, så att även sändare som avviker hörs.
+- **Brandvarnarna har förtur:** lyssningen efter dem fortsätter under en mätning, och ett larm avbryter den. Var tredje lyssning görs på 433,30 MHz även när frekvensen är justerad.
+
+Under **Inställningar** visar **Testa mottagning** vilken frekvens och bandbredd mottagaren använder just nu.
+
 ### Användare
 
 Under **Inställningar** lägger administratören upp användare och väljer vilka enheter var och en får styra. En vanlig användare kan tända, släcka och dimra sina enheter och byta sitt eget lösenord, men ser inga scheman, regler eller inställningar.
@@ -329,11 +352,12 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 |---|---|---|
 | v1.0 | 2026-12-17 | Första utgåvan |
 | v1.01 | 2026-12-26 | Temperatursensor Biltema 84-0815 med Byt ID och sensorregler. Brandvarnare Biltema 21-8005 med larm, kvittering, regler, mejl via Gmail och förtur före allt annat |
+| v1.02 | 2026-12-27 | Frekvensjustering: mäter fjärrkontrollers, sensorers och brandvarnares frekvens, ställer in mottagaren efter dem och sänder till uttagen på fjärrkontrollens frekvens |
 
 ## Ändra webbgränssnittet
 
 > [!IMPORTANT]
-> Ändringarna i v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna och mejlet ur portalen.
+> Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet och frekvensjusteringen ur portalen.
 
 I v1.0 var `web_ui.h` genererad. Redigera källfilerna i mappen `web` och bygg om:
 
@@ -351,6 +375,8 @@ python3 build_web_ui.py
 
 - Provad på en XIAO ESP32-C5: sändning, parning och inläsning av fjärrkontroller för Nexa och Biltema fungerar. XIAO ESP32-C3 är inte provad. Scheman, automationer och uppdatering via WiFi är inte provade på hårdvara.
 - CC1101-registren är valda efter datablad. Räckvidden är inte uppmätt, och mottagningens AGC-värden kan behöva justeras.
+- Frekvensjusteringen är provad i simulering, men inte på gatewayens egen radio. Hur mycket den påverkar räckvidden är inte uppmätt.
+- Att uttagen har samma frekvens som fjärrkontrollen är ett antagande.
 - Nexa självlärande och Biltema 35-0136. Äldre system med kodhjul och andra märkens protokoll stöds inte än.
 - Sensorstödet är provat mot en inspelad signal, och sensorreglerna i simulering, men inget av det på gatewayens egen radio.
 - Brandvarnarstödet är provat mot inspelade paket, och gatewayens egen radio hör dem. Larm vid riktig rök är inte provat.
@@ -373,4 +399,4 @@ python3 build_web_ui.py
 
 ## Radio
 
-Gatewayen sänder på 433,92 MHz med upp till 10 dBm från CC1101-modulen. Du ansvarar själv för att sändaren uppfyller reglerna för licensfri användning där du bor. Ett egenbyggt kort är inte CE-märkt.
+Gatewayen sänder på 433,92 MHz, eller på fjärrkontrollens uppmätta frekvens i närheten, med upp till 10 dBm från CC1101-modulen. Du ansvarar själv för att sändaren uppfyller reglerna för licensfri användning där du bor. Ett egenbyggt kort är inte CE-märkt.
