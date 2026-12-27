@@ -24,7 +24,7 @@ Andra självlärande Nexa-produkter och kompatibla märken använder samma proto
 
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v1.01** (firmware), **v1.0** (kretskort)
+Aktuell version: **v1.02** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
