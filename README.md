@@ -2,12 +2,11 @@
 
 > [!WARNING]
 > **Under uppbyggnad.**
-> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Gatewayen hör också Biltemas brandvarnare. Använd den aldrig som enda brandlarm.
-> Frekvensjusteringen i v1.02
+> Provad på en XIAO ESP32-C5, där sändning, parning och inläsning av fjärrkontroller fungerar för både Nexa och Biltema. Gatewayen tar också emot temperatursensorn Telldus F007TPH och hör Biltemas brandvarnare. Använd den aldrig som enda brandlarm.
 
 433 Gateway är en WiFi-ansluten gateway för fjärrströmbrytare på 433,92 MHz. Den byggs på en Seeed XIAO ESP32-C3 eller XIAO ESP32-C5 med en CC1101-radiomodul, och styrs från en inbyggd webbportal på svenska.
 
-Två system stöds: **Nexa,Proove självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**. Gatewayen tar dessutom emot **Biltema temperatursensor 84-0815** och **Biltema brandvarnare 21-8005**.
+Två system stöds: **Nexa,Proove självlärande** med kompatibla märken, och **Biltema fjärrströmbrytare 35-0136**. Gatewayen tar dessutom emot temperatursensorerna **Biltema 84-0815** och **Telldus F007TPH**, samt **Biltema brandvarnare 21-8005**.
 
 Gatewayen är utvecklad med den här utrustningen:
 
@@ -16,16 +15,17 @@ Gatewayen är utvecklad med den här utrustningen:
 | Nexa fjärrkontroll | LYCT-705 | Signalerna är uppmätta med `rtl_433`. Inläsning som enhet och som sändare är provad |
 | Nexa stickproppsmottagare | MYCR-250 | Mottagaren för Nexa-protokollet |
 | [Biltema temperatursensor](https://www.biltema.se/kontor---teknik/vaderstationer/extra-sensor-till-84-081214-2000063827) | 84-0815 | Signalen är uppmätt med `rtl_433` |
+| Telldus temperatursensor | F007TPH (art.nr 312203) | Mottagningen är provad med gatewayen, och avkodningen mot `rtl_433`-projektets inspelningar |
 | [Biltema brandvarnare](https://www.biltema.se/hem/sakerhet/brandvarnare/brandvarnare-optisk-2-x-aa-2000044121) | 21-8005 | Signalen är uppmätt med RTL-SDR på två brandvarnare |
 | [Biltema fjärrströmbrytare](https://www.biltema.se/bygg/el/fjarrstrombrytare/) | 35-0136 | Fjärrkontrollens signaler är uppmätta. Parning av mottagaren med gatewayens egna koder är provad |
 
-Temperatursensorn säljs som extra sensor till Biltemas väderstationer, till exempel [84-0812](https://www.biltema.se/kontor---teknik/vaderstationer/tradlos-vaderstation-2000063796). Väderstationen behövs inte för gatewayen.
+Biltemas temperatursensor säljs som extra sensor till Biltemas väderstationer, till exempel [84-0812](https://www.biltema.se/kontor---teknik/vaderstationer/tradlos-vaderstation-2000063796). Väderstationen behövs inte för gatewayen.
 
 Andra självlärande Nexa-produkter och kompatibla märken använder samma protokoll, men är inte provade.
 
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v1.02** (firmware), **v1.0** (kretskort)
+Aktuell version: **v1.04** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
@@ -48,7 +48,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 ## Innehåll
 
 - [Stöd projektet](#stöd-projektet)
-- [Funktioner](#funktioner-i-v102)
+- [Funktioner](#funktioner-i-v104)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
 - [Första start](#första-start)
@@ -76,7 +76,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
 | `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v1.02
+## Funktioner i v1.04
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -86,10 +86,11 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - Scheman på klockslag, soluppgång eller solnedgång med förskjutning, per veckodag.
 - Automationer: en fjärrkontroll, rörelsevakt eller dörrsensor kan tända, släcka, växla eller dimra en enhet, med villkor för mörkt/ljust och återställning efter ett antal minuter.
 - Temperatur- och fuktsensorer med protokollet Nexus-TH, till exempel Biltema art.nr 84-0815 (extra sensor till 84-0812_14): mätvärden på Hem, varning när sensorn tystnar eller har lågt batteri, och Byt ID efter batteribyte.
+- Temperatur- och fuktsensorn Telldus F007TPH, med en givare i lådan och en prob på sladd. De visas som två sensorer med var sitt namn, och ID:t behålls vid batteribyte.
 - Sensorregler: en enhet styrs av temperatur eller luftfuktighet, till exempel en fläkt som startar över 65 % och stannar under 60 %.
 - Brandvarnare Biltema art.nr 21-8005: eget namn på varje, larm överst i portalen tills någon kvitterar, och regler som till exempel tänder lampor.
 - Mejl vid brandlarm via Gmail, med ämnet "Brandlarm - " och brandvarnarens namn.
-- Frekvensjustering: varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens mäts när den läggs till. Mottagaren ställs in efter de uppmätta, och uttagen styrs på fjärrkontrollens frekvens.
+- Frekvensjustering: varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens mäts när den läggs till, utom Telldus-sensorernas. Mottagaren ställs in efter de uppmätta, och uttagen styrs på fjärrkontrollens frekvens.
 - Användare: en administratör och upp till fem vanliga användare. Administratören väljer vilka enheter varje användare får styra.
 - Inloggning som ligger kvar i webbläsaren i ett år.
 - Första start som öppen åtkomstpunkt med sökning efter WiFi-nät.
@@ -98,7 +99,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - Firmwareuppdatering via WiFi med versionskontroll.
 - Fabriksåterställning med BOOT-knappen.
 
-Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler, 8 sensorer, 16 sensorregler, 8 brandvarnare.
+Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler, 8 sensorer, 16 sensorregler, 8 brandvarnare. En Telldus F007TPH räknas som två sensorer om du lägger till både givaren i lådan och proben.
 
 ## Hårdvara
 
@@ -150,7 +151,7 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 
 ## Bygga och flasha
 
-1. Installera Arduino IDE och ESP32-kärnan från Espressif. v1.01 är byggd med version 4.0.0. v1.02 kräver version 3.3.12 eller senare.
+1. Installera Arduino IDE och ESP32-kärnan från Espressif. v1.01 är byggd med version 4.0.0. v1.02 och senare kräver version 3.3.12 eller senare.
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
@@ -244,6 +245,7 @@ Vilket kommando som sänds vid riktig rök är inte uppmätt. Gatewayen räknar 
 Brandvarnarna har förtur före allt annat:
 
 - Lyssningen fortsätter medan portalen används, vid WiFi-sökning, vid uppdatering och medan gatewayen ansluter till WiFi vid start. En vanlig sändning tar ca en halv sekund, och brandvarnarens varar tre gånger så länge.
+- Ett Telldus-paket som redan har börjat komma in får skjuta upp en lyssning med högst 120 ms. Nästa lyssning kommer då lika mycket tidigare, så att de blir lika många per larm.
 - Larmreglernas kommandon sänds före alla andra som väntar, och äldre kommandon till samma enhet stryks.
 - Ett larm avbryter en pågående parning eller frekvensmätning.
 - Scheman, sensorregler och fjärrkontroller kan fortfarande ändra enheten efter att larmregeln har körts.
@@ -276,13 +278,24 @@ Under **Automationer > Temperatur och luftfuktighet** väljer du sensor, mätvä
 
 ### Temperatursensorer
 
-Sensorn som stöds är Biltema art.nr 84-0815. Andra sensorer med protokollet Nexus-TH kan också fungera, men är inte provade.
+Två sensorer stöds:
 
-Under **Enheter** väljer administratören **Lägg till sensor**. Listan visar de sensorer som gatewayen har hört de senaste fem minuterna, med temperatur, luftfuktighet och signalstyrka. Grannars sensorer kan också synas. Är du osäker, ta ur och sätt i batterierna: sensorn får då ett nytt ID som hamnar överst i listan.
+| Sensor | Mäter | ID vid batteribyte | Varning för lågt batteri |
+|---|---|---|---|
+| Biltema art.nr 84-0815 | Temperatur och luftfuktighet | Nytt ID, använd **Byt ID** | Ja |
+| Telldus F007TPH | Temperatur och luftfuktighet i lådan, temperatur med prob på sladd | Samma ID | Nej, sensorn sänder ingen batteristatus |
 
-Sensorn slumpar ett nytt ID vid varje batteribyte. Gatewayen känner då inte igen den, och efter 15 minuter visas "Inte hörd på". Öppna sensorn, tryck **Byt ID** och välj den som hördes senast. Namnet behålls.
+Andra sensorer med protokollen Nexus-TH och Fine Offset WH2 kan också fungera, men är inte provade.
+
+Under **Enheter** väljer administratören **Lägg till sensor**. Listan visar de sensorer som gatewayen har hört de senaste fem minuterna, med temperatur, luftfuktighet och signalstyrka. Grannars sensorer kan också synas. Är du osäker, ta ur och sätt i batterierna: sensorn hamnar då överst i listan.
+
+**Biltema 84-0815** slumpar ett nytt ID vid varje batteribyte. Gatewayen känner då inte igen den, och efter 15 minuter visas "Inte hörd på". Öppna sensorn, tryck **Byt ID** och välj den som hördes senast. Namnet behålls.
+
+**Telldus F007TPH** visas som två sensorer i listan, till exempel "Telldus, kanal 3, inbyggd givare" och "Telldus, kanal 3, prob på sladd". Lägg till den du vill ha, eller båda. Kanalen, 1 till 8, ställs med mikrobrytarna i sensorn enligt tabellen på baksidan. Ändrar du kanalen får sensorn ett nytt ID, och då väljer du **Byt ID**. Har du flera F007TPH behöver de olika kanaler, annars går de inte att skilja åt.
 
 Mätvärdena visas på **Hem** för alla användare. De sparas inte, så efter en omstart dröjer det upp till ett par minuter innan de visas igen.
+
+#### Protokoll för Biltema 84-0815
 
 Protokollet är uppmätt med rtl_433 (Nexus-TH): OOK på 433,92 MHz, pulser på 500 µs och mellanrum på 1000 µs för 0, 2000 µs för 1 och 4000 µs mellan paketen. Paketet är 36 bitar:
 
@@ -298,6 +311,21 @@ Protokollet är uppmätt med rtl_433 (Nexus-TH): OOK på 433,92 MHz, pulser på 
 
 Kontrollsumma saknas. Gatewayen kräver därför två likadana paket i rad och rimliga värden.
 
+#### Protokoll för Telldus F007TPH
+
+Protokollet heter Fineoffset-TelldusProove i rtl_433 och är en variant av Fine Offset WH2. Tiderna är uppmätta på [rtl_433-projektets inspelningar](https://github.com/merbanan/rtl_433_tests/tree/master/tests/telldus/02): OOK på 433,92 MHz, en puls på ca 450 µs är 1 och en på ca 1400 µs är 0, med ca 1000 µs mellanrum. Paketet börjar med åtta ettor, följda av 40 bitar:
+
+| Bitar | Innehåll |
+|---|---|
+| 4 | Typ, alltid 4 |
+| 8 | ID: en etta, tre bitar kanal (0 = kanal 1) och fyra bitar givare (7 = i lådan, 8 = prob på sladd) |
+| 1 | Minustecken |
+| 11 | Temperatur i tiondels grader |
+| 8 | Luftfuktighet i procent, 255 = saknas |
+| 8 | Kontrollsumma, CRC-8 med polynomet 0x31 |
+
+Eftersom paketet har en kontrollsumma räcker det att gatewayen hör det en gång.
+
 ### Frekvensjustering
 
 Enkla sändare ligger ofta en bit från den frekvens de är märkta med. Från v1.02 mäter gatewayen därför varje sändares verkliga frekvens när du lägger till den. Det som redan var tillagt i en äldre version mäts när det hörs.
@@ -305,13 +333,14 @@ Enkla sändare ligger ofta en bit från den frekvens de är märkta med. Från v
 | Enhet | Så mäts den |
 |---|---|
 | Fjärrkontroll, Nexa eller Biltema | Håll in knappen ett par sekunder medan portalen lyssnar. Ett kort tryck på en Nexa räcker inte |
-| Temperatursensor | Automatiskt när den sänder, ungefär en gång i minuten |
+| Temperatursensor Biltema 84-0815 | Automatiskt när den sänder, ungefär en gång i minuten |
+| Temperatursensor Telldus F007TPH | Mäts inte, sändningen är för kort |
 | Brandvarnare | Håll in testknappen tills den larmar |
 | Uttag och andra mottagare | Går inte att mäta, eftersom de inte sänder. De antas ha samma frekvens som fjärrkontrollen |
 
 Den uppmätta frekvensen visas när du öppnar enheten, sändaren, sensorn eller brandvarnaren för att ändra den. **Mät om** glömmer värdet, och nästa sändning mäts på nytt.
 
-- **Mottagning:** gatewayen kan inte veta vem som sänder härnäst. Radion ställs därför mitt emellan de uppmätta sändarna. När alla är uppmätta minskas bandbredden från 325 kHz till som lägst 203 kHz, vilket teoretiskt ger upp till 2 dB bättre känslighet.
+- **Mottagning:** gatewayen kan inte veta vem som sänder härnäst. Radion ställs därför mitt emellan de uppmätta sändarna. När alla är uppmätta minskas bandbredden från 325 kHz till som lägst 203 kHz, vilket teoretiskt ger upp till 2 dB bättre känslighet. Är en Telldus-sensor tillagd används alltid 325 kHz, eftersom dess frekvens inte är känd.
 - **Sändning:** har enheten samma kod som en uppmätt fjärrkontroll används den fjärrkontrollens frekvens. Annars används medelvärdet av de uppmätta fjärrkontrollerna i samma system, Nexa eller Biltema. Är ingen uppmätt sänder gatewayen på 433,92 MHz.
 - **Nya enheter:** medan portalen lyssnar efter en ny enhet används grundfrekvensen och full bandbredd, så att även sändare som avviker hörs.
 - **Brandvarnarna har förtur:** lyssningen efter dem fortsätter under en mätning, och ett larm avbryter den. Var tredje lyssning görs på 433,30 MHz även när frekvensen är justerad.
@@ -360,6 +389,8 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 | v1.0 | 2026-12-17 | Första utgåvan |
 | v1.01 | 2026-12-26 | Temperatursensor Biltema 84-0815 med Byt ID och sensorregler. Brandvarnare Biltema 21-8005 med larm, kvittering, regler, mejl via Gmail och förtur före allt annat |
 | v1.02 | 2026-12-27 | Frekvensjustering: mäter fjärrkontrollers, sensorers och brandvarnares frekvens, ställer in mottagaren efter dem och sänder till uttagen på fjärrkontrollens frekvens |
+| v1.03 | 2026-12-27 | Temperatur- och fuktsensor Telldus F007TPH, med inbyggd givare och prob på sladd |
+| v1.04 | 2026-12-27 | En lyssning efter brandvarnare som har väntat på ett Telldus-paket tas igen direkt efteråt |
 
 ## Ändra webbgränssnittet
 
@@ -385,7 +416,7 @@ python3 build_web_ui.py
 - Frekvensjusteringen är provad i simulering, men inte på gatewayens egen radio. Hur mycket den påverkar räckvidden är inte uppmätt.
 - Att uttagen har samma frekvens som fjärrkontrollen är ett antagande.
 - Nexa självlärande och Biltema 35-0136. Äldre system med kodhjul och andra märkens protokoll stöds inte än.
-- Sensorstödet är provat mot en inspelad signal, och sensorreglerna i simulering, men inget av det på gatewayens egen radio.
+- Temperatursensorn Telldus F007TPH är provad med gatewayen och fungerar. Biltema 84-0815 är bara provad mot en inspelad signal, och sensorreglerna bara i simulering.
 - Brandvarnarstödet är provat mot inspelade paket, och gatewayens egen radio hör dem. Larm vid riktig rök är inte provat.
 - Mejlutskicket är provat mot en simulerad mejlserver, men inte med ett riktigt Gmail-konto.
 - Brandvarnare hörs inte medan gatewayen är strömlös, och inte de första sekunderna efter en omstart.
