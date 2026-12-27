@@ -251,6 +251,11 @@ ${d.type?`<input type="range" min="0" max="15" value="${d.level}" data-a="dim" a
 }
 // Sensorer. Biltemas sensor sänder ungefär en gång i minuten; efter en kvarts tystnad visas en varning.
 const SEN_OLD=900;
+// Uppmätt frekvens. f i kHz, 0 = inte uppmätt.
+const mhz=f=>(f/1000).toFixed(3).replace('.',',')+' MHz';
+const frqBox=(f,how)=>`<label>Frekvens</label><div class="code"><span id="ftx">${f?mhz(f):'Inte uppmätt'}</span>${f?'<button type="button" class="lnk" id="bfrq">Mät om</button>':''}</div>
+<p class="hint" style="margin:8px 0 0" id="fhi" ${f?'hidden':''}>${how}</p>`;
+function frqBtn(k,id){const b=$('#bfrq',df);if(b)b.onclick=async()=>{b.disabled=true;const r=await api('/api/frq',{k,id});if(!r||!r.ok){b.disabled=false;return toast((r&&r.err)||'Det gick inte.')}b.hidden=true;$('#ftx',df).textContent='Inte uppmätt';$('#fhi',df).hidden=false;load()}}
 const degC=t=>(t/10).toFixed(1).replace('.',',').replace('-','−')+' °C';
 const senOld=x=>x.age<0?S.up>SEN_OLD:x.age>SEN_OLD;
 function senRow(x,full){
@@ -406,7 +411,20 @@ async function learn(bilt){
 const t=$('#ctx',df);t.textContent='Lyssnar. Tryck på knappen på fjärrkontrollen eller utlös sensorn.';
 const set=(p,c,u)=>{$('#fcode',df).value=c;$('#funit',df).value=u;$('#fsys',df).value=p;$('#fhas',df).value=1;
 const o=bilt===true&&S.inp.find(x=>(x.proto||0)==p&&x.code==c&&x.unit==u&&x.id!=curInp);
-t.textContent=codeTxt(p,c,u)+(o?'. Finns redan som sändaren '+o.name+'.':'')};
+const m=codeTxt(p,c,u)+(o?'. Finns redan som sändaren '+o.name+'.':'');t.textContent=m;return tune(p,c,m)};
+// Gatewayen mäter frekvensen medan knappen hålls in. Det går att spara utan, då mäts den vid ett senare tryck.
+const tune=async(p,c,m)=>{
+const here=()=>dlg.open&&t.isConnected&&$('#fcode',df).value==c;
+const say=x=>{t.textContent=m+(m.endsWith('.')?' ':'. ')+x};
+for(let i=0;i<40&&here();i++){
+const q=await api('/api/rx'),f=q&&(p?q.bfr:q.f);
+if(!here())return;
+if(f)return say('Frekvens '+mhz(f)+'.');
+say('Håll in knappen ett par sekunder så mäts frekvensen.');
+await new Promise(r=>setTimeout(r,600));
+}
+if(here())say('Frekvensen hann inte mätas. Du kan spara ändå, den mäts när knappen används.');
+};
 let r=await api('/api/rx');const s0=r.seq;let b0=r.bseq;
 for(let i=0;i<50&&dlg.open;i++){
 await new Promise(r=>setTimeout(r,600));
@@ -467,10 +485,11 @@ let run=true,got=cds(f);recStop=()=>{run=false};
 if(got.length>=4){got=[];f.value=''}
 btn.textContent='Stoppa';
 say(`Lyssnar. Tryck ${lbl} på fjärrkontrollen fyra gånger med ett par sekunder emellan.`);
-let seen=((await api('/api/rx'))||{}).bseq||0;const t0=Date.now();
+let bf=0,seen=((await api('/api/rx'))||{}).bseq||0;const t0=Date.now();
 while(run&&dlg.open&&f.isConnected&&got.length<4&&Date.now()-t0<40000){
 await new Promise(r=>setTimeout(r,350));
 const r=await api('/api/rx');if(!r||!r.b)continue;
+if(r.bfr)bf=r.bfr;
 const k=Math.min(r.bseq-seen,r.b.length);seen=r.bseq;
 for(const c of k>0?r.b.slice(-k):[]){
 const h=c.toString(16).toUpperCase().padStart(6,'0');
@@ -485,6 +504,7 @@ btn.textContent='Spela in';
 if(got.length>=4)say(`Alla fyra koderna för ${lbl} är inspelade. ${cds(o).length?biltInfo(cds($('#fcon',df)),cds($('#fcoff',df))):''}`);
 else if(!got.length)say(run?'Hörde ingenting. Håll fjärrkontrollen någon meter från gatewayen och försök igen.':'');
 else say(`${got.length} av 4 koder för ${lbl}. Det räcker för att styra, men spela in igen för att få med alla.`);
+if(got.length&&bf)st.textContent+=' Frekvens '+mhz(bf)+'.';
 }
 function devDlg(d){
 const n=!d;d=d||{id:-1,name:'',type:0,proto:0,code:1+Math.floor(Math.random()*67108862),unit:0,fav:1};
@@ -506,6 +526,8 @@ ${n?'<p class="hint" style="margin:8px 0 0">En ny kod är unik för den här enh
 <input id="fcoff" class="cds" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" value="${esc(d.coff||'')}" placeholder="Till exempel C44983 C25FD3">
 <p class="hint" id="rst" style="margin:8px 0 0;min-height:1.4em" aria-live="polite"></p>
 </div>
+${n?'':`<label>Sändfrekvens</label><div class="code"><span id="ftx">${mhz(d.tf)}</span>${d.f?'<button type="button" class="lnk" id="bfrq">Mät om</button>':''}</div>
+<p class="hint" style="margin:8px 0 0">${d.f?'Uppmätt på fjärrkontrollen med samma kod.':d.tf!=433920?`Samma som dina ${d.proto?'Biltema':'Nexa'}-fjärrkontroller.`:'Standardfrekvensen. När en fjärrkontroll i samma system är uppmätt används dess frekvens.'}</p><p class="hint" id="fhi" hidden>Håll in en knapp på fjärrkontrollen ett par sekunder, så mäts frekvensen.</p>`}
 ${n?'':'<p class="hint" style="margin:8px 0 0"><button type="button" class="lnk" id="bpair">Para mottagaren igen</button></p>'}
 <label class="chk" style="margin-top:16px"><input type="checkbox" id="ffav" ${d.fav?'checked':''}> Visa på Hem</label>`,
 ()=>{if(recStop)recStop();return api('/api/dev/save',{id:d.id,name:val('fname'),proto:val('fproto'),type:val('ftype'),code:val('fcode'),unit:val('funit'),con:val('fcon'),coff:val('fcoff'),fav:$('#ffav',df).checked?1:0})},
@@ -527,6 +549,7 @@ if(d.proto&&d.con)st.textContent=biltInfo(cds(fc),cds(fo));
 if(!n)$('#bpair',df).onclick=()=>{dlg.close();pairDlg(d)};
 $('#bnew',df).onclick=()=>{const c=1+Math.floor(Math.random()*67108862);$('#fcode',df).value=c;$('#funit',df).value=0;$('#ctx',df).textContent='ID '+c+', kanal 1'};
 $('#blearn',df).onclick=()=>learn();
+frqBtn('dev',d.id);
 $('#bcon',df).onclick=()=>record('con');$('#bcoff',df).onclick=()=>record('coff');
 }
 // Felsökning av mottagningen: visar vad radion gör medan man trycker på en fjärrkontroll
@@ -569,6 +592,7 @@ const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs,xf=r.xf-b.xf,sf=r.sf-b
 kv.innerHTML=`<dt>Radiokrets</dt><dd>${r.ok?'Svarar, version '+r.ver:'Svarar inte'}</dd>
 <dt>Läge</dt><dd>${r.state==13?'Tar emot':'Tar inte emot (läge '+r.state+')'}</dd>
 <dt>Signalstyrka</dt><dd>${r.rssi} dBm, högst ${mx} dBm</dd>
+<dt>Mottagare</dt><dd>${mhz(r.rf)}, bandbredd ${r.bw} kHz. Brandvarnare ${mhz(r.srf)}</dd>
 <dt>Flanker på GDO2</dt><dd>${r.eps} per sekund</dd>
 <dt>Nexa</dt><dd>${nf} paket, ${ns} startpulser</dd>
 <dt>Biltema</dt><dd>${bf} paket, ${bs} synkpulser</dd>
@@ -639,7 +663,7 @@ let sel=n?'':x.code+':'+x.ch;
 openDlg(n?'Ny sensor':'Ändra sensor',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(x.name)}" placeholder="Till exempel Balkongen">
 ${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 84-0815.</p>':''}
-${n?'':`<label>Sensor</label><div class="code"><span id="stx">${senTxt(x.code,x.ch)}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`}
+${n?'':`<label>Sensor</label><div class="code"><span id="stx">${senTxt(x.code,x.ch)}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`+frqBox(x.f,'Mäts automatiskt någon av de närmaste gångerna sensorn sänder, ungefär en gång i minuten.')}
 <div id="spw" ${n?'':'hidden'}><label id="splb">${n?'Välj sensor':'Välj sensorns nya ID'}</label><div class="pick" id="sp" role="radiogroup" aria-labelledby="splb"></div>
 <p class="hint" id="sph" style="margin:8px 0 0" aria-live="polite">Lyssnar. Sensorn sänder ungefär en gång i minuten, och direkt när du sätter i batterierna.</p>
 <p class="hint" style="margin:8px 0 0">${n?'Grannars sensorer kan också synas. Jämför temperaturen, eller ta ur och sätt i batterierna: då får sensorn ett nytt ID som hamnar överst.':'Sensorn får ett nytt ID vid varje batteribyte. Den som hördes senast står överst. Namnet behålls.'}</p></div>`,
@@ -659,7 +683,7 @@ let l=rows[k];
 if(!l){l=rows[k]=document.createElement('label');l.className='chk';l.innerHTML=`<input type="radio" name="sp" value="${k}"><span><b></b><small></small></span>`;l.firstChild.checked=k==sel}
 l.firstChild.disabled=!!o;
 $('b',l).textContent=degC(m.t)+(m.h?`, ${m.h} %`:'');
-$('small',l).textContent=`${senTxt(m.code,m.ch)}, ${m.rssi} dBm, för ${ago(m.age)} sedan`+(o?`. Används av ${o.name}`:!n&&m.code==x.code&&m.ch==x.ch?'. Nuvarande':'');
+$('small',l).textContent=`${senTxt(m.code,m.ch)}, ${m.rssi} dBm, ${m.f?mhz(m.f)+', ':''}för ${ago(m.age)} sedan`+(o?`. Används av ${o.name}`:!n&&m.code==x.code&&m.ch==x.ch?'. Nuvarande':'');
 if(box.children[i]!==l)box.insertBefore(l,box.children[i]||null);
 });
 for(const k in rows)if(!seen[k]&&k!=sel){rows[k].remove();delete rows[k]}
@@ -669,6 +693,7 @@ await new Promise(r=>setTimeout(r,2000));
 }
 }
 box.hidden=true;
+frqBtn('sen',x.id);
 if(n)listen();else $('#bswap',df).onclick=e=>{e.target.hidden=true;$('#spw',df).hidden=false;listen()};
 }
 // Brandvarnare: listan visar dem som har hörts de senaste tio minuterna.
@@ -677,7 +702,7 @@ const n=!x;x=x||{id:-1,name:'',code:''};
 let sel=x.code;
 openDlg(n?'Ny brandvarnare':'Ändra brandvarnare',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(x.name)}" placeholder="Till exempel Kök">
-${n?'':`<label>Brandvarnare</label><div class="code"><span id="stx">ID ${x.code}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`}
+${n?'':`<label>Brandvarnare</label><div class="code"><span id="stx">ID ${x.code}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`+frqBox(x.f,'Håll in testknappen tills brandvarnaren larmar, så mäts frekvensen. Då larmar även gatewayen.')}
 <div id="spw" ${n?'':'hidden'}><label id="splb">Välj brandvarnare</label><div class="pick" id="sp" role="radiogroup" aria-labelledby="splb" hidden></div>
 <p class="hint" style="margin:8px 0 0" aria-live="polite" id="sph">Lyssnar. Håll in testknappen på brandvarnaren tills den larmar. Den som hördes senast står överst.</p></div>
 ${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 21-8005.</p>':''}`,
@@ -694,13 +719,14 @@ const o=S.smk.find(y=>y.id!=x.id&&y.code==m.code);let l=rows[m.code];
 if(!l){l=rows[m.code]=document.createElement('label');l.className='chk';l.innerHTML=`<input type="radio" name="sp" value="${m.code}"><span><b></b><small></small></span>`;l.firstChild.checked=m.code==sel}
 l.firstChild.disabled=!!o;
 $('b',l).textContent='ID '+m.code;
-$('small',l).textContent=`Hörd för ${ago(m.age)} sedan`+(m.cmd==17?', ihopkoppling':'')+(o?`. Används av ${o.name}`:'');
+$('small',l).textContent=`${m.f?mhz(m.f)+', h':'H'}örd för ${ago(m.age)} sedan`+(m.cmd==17?', ihopkoppling':'')+(o?`. Används av ${o.name}`:'');
 if(box.children[i]!==l)box.insertBefore(l,box.children[i]||null);
 });
 box.hidden=!box.children.length;
 await new Promise(r=>setTimeout(r,1500));
 }
 }
+frqBtn('smk',x.id);
 if(n)listen();else $('#bswap',df).onclick=e=>{e.target.hidden=true;$('#spw',df).hidden=false;listen()};
 }
 // Mejl vid brandlarm. Det sparade applösenordet skickas aldrig hit, bara uppgiften att det finns.
@@ -744,10 +770,12 @@ const n=!d;curInp=d?d.id:-1;d=d||{id:-1,name:'',code:0,unit:0,proto:0};
 openDlg(n?'Ny sändare':'Ändra sändare',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(d.name)}" placeholder="Till exempel Rörelsevakt hall">
 ${codeBox(d.code,d.unit,d.proto,!n)}<button type="button" class="lnk" id="blearn">Lyssna</button></div>
+${n?'':frqBox(d.f,'Håll in en knapp på sändaren ett par sekunder, så mäts frekvensen.')}
 <p class="hint" style="margin:8px 0 0">En sändare är en knapp med både På och Av. Lägg upp den en gång och välj Slår på eller Slår av i regeln. Fungerar med Nexa och med Biltemas fjärrkontroll 35-0136.</p>`,
 ()=>+val('fhas')?api('/api/inp/save',{id:d.id,name:val('fname'),proto:val('fsys'),code:val('fcode'),unit:val('funit')}):{ok:false,err:'Tryck på Lyssna och använd sändaren först.'},
 n?null:()=>api('/api/inp/del',{id:d.id}),null,n?'':`Ta bort sändaren ${d.name}? Reglerna som använder den tas också bort.`);
 $('#blearn',df).onclick=()=>learn(true);
+frqBtn('inp',d.id);
 if(n)learn(true);
 }
 const devOpts=sel=>opts(S.dev.map(d=>[d.id,d.name]),sel);

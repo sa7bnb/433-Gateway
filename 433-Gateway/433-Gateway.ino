@@ -13,6 +13,9 @@
                       lägg till, visning på Hem, Byt ID och regler på temperatur och luftfuktighet.
                       Brandvarnare Biltema art.nr 21-8005: lägg till, larm med kvittering och regler.
                       Brandvarnarna har förtur före allt annat. Mejl vid brandlarm via Gmail.
+    v1.02 2026-12-27  Mäter varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens när den
+                      läggs till, och ställer in mottagaren efter de uppmätta (se FRQ_STEP).
+                      Sänder till uttagen på fjärrkontrollens uppmätta frekvens.
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
@@ -69,7 +72,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "1.01"
+#define FW_VERSION "1.02"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -157,6 +160,35 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define INP_SMK       100        // Rule.inp: 100 + plats = en viss brandvarnare
 #define INP_SMK_ANY   200        // Rule.inp: vilken tillagd brandvarnare som helst
 
+// ---------- Frekvensmätning ----------
+// Billiga sändare ligger ofta några tiotal kHz från den frekvens de är märkta med. CC1101 kan bara mäta
+// avvikelsen själv vid FSK (registret FREQEST), inte vid OOK. Därför mäts de två slagen på olika sätt:
+//   OOK (Nexa, Biltema, Nexus): medan sändningen pågår stegas ett smalt filter, 102 kHz, förbi 433,92 MHz
+//     och signalstyrkan noteras i varje steg. Mitt emellan de två flankerna ligger sändaren.
+//     Två svep i rad måste ge samma svar, annars kastas mätningen och nästa sändning får duga.
+//   FSK (brandvarnarna): FREQEST läses vid varje mottaget paket, och medianen av de senaste används.
+// Mottagaren vet inte vem som sänder härnäst, så den kan inte stå på en egen frekvens för varje enhet.
+// Den ställs mitt emellan de uppmätta, och bandbredden görs så smal som deras spridning tillåter: mindre
+// brus ger bättre känslighet. Finns en sändare som inte är uppmätt används full bandbredd, 325 kHz.
+// Medan portalen lyssnar efter en ny enhet gäller alltid 433,92 MHz (433,30) och full bandbredd.
+// Ett uttag sänder inget och går inte att mäta. Det antas ligga på samma frekvens som sin fjärrkontroll, så
+// sändningen görs där: i första hand den fjärrkontroll som enheten delar kod med, annars medelvärdet av de
+// uppmätta fjärrkontrollerna i samma system (Nexa eller Biltema). Är ingen uppmätt gäller 433,92 MHz.
+// Brandvarnarna har förtur även här: radion släpps efter varje mätpunkt, högst ca 15 ms, och ett larm avbryter
+// mätningen. Deras egen frekvens mäts i det vanliga lyssnandet och tar ingen extra tid.
+// Frekvensen sparas i en byte per enhet, som var oanvänd och 0 i v1.01: 0 = inte uppmätt, annars
+// 128 + avvikelsen i steg om 2 kHz.
+#define FRQ_STEP      25         // kHz mellan mätpunkterna
+#define FRQ_N         17         // mätpunkter: -200 till +200 kHz
+#define FRQ_SWEEPS    3          // högst så många svep per försök
+#define FRQ_AGREE     12         // kHz: så lika ska två svep vara
+#define FRQ_TRIES     8          // misslyckade försök innan en känd sändare lämnas i fred till nästa omstart
+#define FRQ_LOG       12
+#define FRQ_MARGIN    60         // kHz på var sida om de uppmätta: signalens bredd, mätfel och temperaturdrift
+#define FRQ_OOK       433920     // kHz
+#define FRQ_SMK       433301
+#define PROTO_NEXUS   2          // bara i FrqLog
+
 // ---------- Gränser ----------
 #define MAX_SEN   8
 #define MAX_SRULE 16
@@ -170,27 +202,28 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define MAX_SESS  10
 #define CFG_MAGIC 0x4E475731UL   // "NGW1"
 
-struct Device  { uint8_t used, type, unit, fav, on, level, proto, rsv; uint32_t code; char name[32]; };   // proto: PROTO_NEXA eller PROTO_BILT
+struct Device  { uint8_t used, type, unit, fav, on, level, proto, frq; uint32_t code; char name[32]; };   // proto: PROTO_NEXA eller PROTO_BILT, frq: fjärrkontrollen med samma kod
 struct Codes   { uint32_t on[BILT_CODES], off[BILT_CODES]; };   // Biltema: 24-bitarskoder, 0 = tom plats
 struct Sched   { uint8_t used, dev, en, days, mode, h, m, act, lvl, rsv; int16_t off; };
-struct Input   { uint8_t used, unit, proto, rsv; uint32_t code; char name[32]; };   // Biltema: code = fjärr-ID, unit = knappens halvbyte
+struct Input   { uint8_t used, unit, proto, frq; uint32_t code; char name[32]; };   // Biltema: code = fjärr-ID, unit = knappens halvbyte
 struct Rule    { uint8_t used, en, inp, ev, cond, dev, act, lvl; uint16_t revert; uint8_t rsv[2]; };
 struct User    { uint8_t used, admin, all, rsv; char name[24]; uint8_t salt[16]; uint8_t hash[32]; uint32_t devs; };   // devs: bitmask över tillåtna enheter
 struct Session { uint8_t used, user, rsv[2]; uint8_t token[16]; };
 struct Config  { uint32_t magic; char ssid[33]; char pass[65]; char tz[48]; float lat, lon; };
 struct Sha256  { uint32_t h[8]; uint8_t buf[64]; uint32_t len; uint64_t total; };
-struct Sensor  { uint8_t used, code, ch, rsv; char name[32]; };   // code: sensorns slumpade ID, ch: 0-3
+struct Sensor  { uint8_t used, code, ch, frq; char name[32]; };   // code: sensorns slumpade ID, ch: 0-3
 // Sensorregel: what 0 temperatur, 1 fukt; dir 0 över, 1 under; gränserna i tiondelar (grader eller procent).
 // back: gör motsatsen när värdet har passerat blim. active sparas, så att en omstart inte tappar en fläkt som går.
 struct SenRule { uint8_t used, en, sen, what, dir, dev, act, lvl, back, active, rsv[2]; int16_t lim, blim; };
 struct Reading { uint8_t ok, code, ch, batt, hum; int8_t rssi; int16_t temp; uint32_t at; };   // temp i tiondels grader, hum 0 = saknas
-struct Smoke    { uint8_t used, rsv[3]; uint32_t code; char name[32]; };
+struct Smoke    { uint8_t used, frq, rsv[2]; uint32_t code; char name[32]; };
 struct SmokeAl  { uint8_t on, cmd, rsv[2]; uint32_t at; };   // okvitterat larm, sparas. at: klockslag, 0 = okänt
-struct SmokeLog { uint8_t ok, cmd; uint32_t code, at; };
+struct SmokeLog { uint8_t ok, cmd, fn; int8_t f[5]; uint32_t code, at; };   // f: senaste avvikelserna i steg om 2 kHz, fn: antal
+struct FrqLog   { uint8_t ok, proto, frq, tries; uint32_t key, at; };
 struct MailCfg  { uint8_t on, rsv; uint16_t port; char host[64], user[72], pass[64], to[200]; };   // to: adresser med komma emellan
 struct MailPend { uint8_t on, cmd, rsv[2]; uint32_t at; char name[32]; };   // brandlarm som ska mejlas, sparas
 struct MailJob  { MailCfg c; MailPend p; int slot, res; uint32_t gen; char msg[120]; };   // slot -1 = testmejl
-struct SmkHit  { uint32_t code; uint8_t cmd; };
+struct SmkHit  { uint32_t code; uint8_t cmd; int8_t off; };   // off: avvikelse i steg om 2 kHz
 struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts, dev; };   // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar)
 
 static Device  dev[MAX_DEV];
@@ -219,6 +252,10 @@ static uint32_t smkSeen[MAX_SMK];          // millis när den senast hördes, 0 
 static SmokeLog smkLog[SMK_LOG];
 static uint32_t dbgSmkFrames = 0, dbgSmkBad = 0, dbgSmkPeakAt = 0;   // bad: synkord hört men fel innehåll
 static int      dbgSmkPeak = -138;         // starkaste signal på 433,30 MHz de senaste 30 s, dBm
+static FrqLog  frqLog[FRQ_LOG];            // senast hörda OOK-sändare och deras uppmätta frekvens
+static int     ookOff = 0, ookBw = 325;    // mottagarens läge på 433,92: avvikelse och bandbredd i kHz
+static volatile int smkOff = 0;            // och på 433,30
+static uint32_t addAt = 0, smkAddAt = 0;   // millis när portalen senast lyssnade efter en ny enhet, 0 = aldrig
 static Reading senLog[SEN_LOG];            // allt som hörts, en rad per ID och kanal
 
 static WebServer   server(80);
@@ -405,8 +442,16 @@ static const uint8_t CC_SMK[][2] = {
   {0x17, 0x0C},                               // stanna i mottagning efter ett paket
   {0x19, 0x1D}, {0x1A, 0x1D}, {0x1B, 0xC7}, {0x1C, 0x00}, {0x1D, 0xB2}, {0x21, 0xB6}, {0x23, 0xEA},
 };
+static void ccFreq(uint32_t base, int khz) {              // kretsen måste stå i viloläget
+  uint32_t f = base + (int32_t)khz * 65536 / 26000;      // 26 MHz / 2^16 = 0,397 kHz per steg
+  ccWrite(0x0D, f >> 16); ccWrite(0x0E, f >> 8); ccWrite(0x0F, f);
+}
+#define CC_F_OOK 0x10B071UL                              // samma värden som i tabellerna
+#define CC_F_SMK 0x10AA59UL
 static void ccOokRegs() {
   for (size_t i = 0; i < sizeof(CC_INIT) / 2; i++) ccWrite(CC_INIT[i][0], CC_INIT[i][1]);
+  if (ookOff) ccFreq(CC_F_OOK, ookOff);
+  if (ookBw != 325) ccWrite(0x10, ookBw == 203 ? 0x87 : ookBw == 232 ? 0x77 : 0x67);
   ccWrite(0x1A, 0x6C);                         // BSCFG, kretsens grundvärde
 }
 
@@ -464,9 +509,29 @@ static void sendFrame(rmt_data_t *f, size_t n) {
 }
 
 static rmt_data_t biltBuf[BILT_REPEATS * 25];            // en hel Biltema-sändning
+static int frqKhz(uint8_t f) { return ((int)f - 128) * 2; }     // sparad byte till avvikelse i kHz
+// Avvikelsen att sända med till en enhet: fjärrkontrollens, annars medelvärdet för systemet (se FRQ_STEP).
+static int frqTx(uint8_t proto, uint8_t own) {
+  if (own) return frqKhz(own);
+  int sum = 0, n = 0;
+  for (int i = 0; i < MAX_INP; i++) if (inp[i].used && inp[i].proto == proto && inp[i].frq) { sum += frqKhz(inp[i].frq); n++; }
+  for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && dev[i].proto == proto && dev[i].frq) { sum += frqKhz(dev[i].frq); n++; }
+  return n ? sum / n : 0;
+}
+static int txOffset(const TxCmd &c) {
+  uint8_t own = 0, proto = c.kind == 3 ? PROTO_BILT : PROTO_NEXA;
+  for (int i = 0; i < MAX_DEV && !own; i++) {
+    if (!dev[i].used || dev[i].proto != proto) continue;
+    bool hit = proto == PROTO_NEXA && dev[i].code == c.code;
+    for (int k = 0; k < BILT_CODES && proto == PROTO_BILT; k++) if (cod[i].on[k] == c.code || cod[i].off[k] == c.code) hit = true;
+    if (hit) own = dev[i].frq;
+  }
+  return frqTx(proto, own);
+}
 static void radioTx(const TxCmd &c) {
   rmt_data_t f[80];
   bool bilt = c.kind == 3;
+  int tf = txOffset(c);
   size_t n = bilt ? biltFrame(f, c.code) : nexaFrame(f, c.code, c.unit, c.kind, c.level);
   // Biltema-paketen har ingen paus emellan, så alla tolv läggs i en buffert och går ut i ett svep.
   // Annars hamnar programmets fördröjning mellan två anrop mitt i pulståget.
@@ -478,10 +543,16 @@ static void radioTx(const TxCmd &c) {
     {
     RadioLock lk;                                        // släpps mellan omgångarna, så att brandvarnarna hörs
     gpio_intr_disable((gpio_num_t)PIN_GDO2);             // brusflanker från mottagaren ska inte störa tidhållningen
-    if (radioOk) { ccGoto(CC_STX); delay(1); }
+    if (radioOk) {
+      if (tf != ookOff) { ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccFreq(CC_F_OOK, tf); }     // uttagets frekvens
+      ccGoto(CC_STX); delay(1);
+    }
     if (bilt) { sendFrame(biltBuf, n * BILT_REPEATS); delay(12); }   // tystnad efter sista paketet, som fjärren
     else for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
-    if (radioOk) ccGoto(CC_SRX);
+    if (radioOk) {
+      if (tf != ookOff) { ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccFreq(CC_F_OOK, ookOff); }
+      ccGoto(CC_SRX);
+    }
     gpio_intr_enable((gpio_num_t)PIN_GDO2);
     }
     if (b + 1 < c.bursts) { delay(250); if (smkQ && uxQueueMessagesWaiting(smkQ)) break; }   // larm avbryter en parning
@@ -798,13 +869,22 @@ static void smokeRules(int i) {
   }
   alarmTx = false;
 }
-static void onSmoke(uint32_t code, uint8_t cmd) {
+// Uppmätt frekvens som den sparas: medianen av de senaste paketen, 0 om färre än tre har hörts.
+static uint8_t smkFrq(const SmokeLog &l) {
+  if (l.fn < 3) return 0;
+  int8_t a[5]; memcpy(a, l.f, 5);
+  for (int i = 1; i < l.fn; i++) for (int j = i; j > 0 && a[j] < a[j - 1]; j--) { int8_t t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; }
+  return (uint8_t)(128 + a[l.fn / 2]);
+}
+static void onSmoke(uint32_t code, uint8_t cmd, int8_t off) {
   uint32_t now = millis() | 1;
   dbgSmkFrames++; rxSeqSen++; rxLedUntil = now + 120;
   int k = -1;
   for (int i = 0; i < SMK_LOG && k < 0; i++) if (smkLog[i].ok && smkLog[i].code == code) k = i;
   for (int i = 0; i < SMK_LOG && k < 0; i++) if (!smkLog[i].ok) k = i;
   if (k < 0) { k = 0; for (int i = 1; i < SMK_LOG; i++) if (now - smkLog[i].at > now - smkLog[k].at) k = i; }
+  if (!smkLog[k].ok || smkLog[k].code != code) smkLog[k].fn = 0;
+  memmove(smkLog[k].f + 1, smkLog[k].f, 4); smkLog[k].f[0] = off; if (smkLog[k].fn < 5) smkLog[k].fn++;
   smkLog[k].ok = 1; smkLog[k].code = code; smkLog[k].cmd = cmd; smkLog[k].at = now;
   for (int i = 0; i < MAX_SMK; i++) {
     if (!smk[i].used || smk[i].code != code || cmd == SMK_PAIR) continue;
@@ -819,6 +899,8 @@ static void onSmoke(uint32_t code, uint8_t cmd) {
     }
     smokeRules(i);
   }
+  uint8_t f = smkFrq(smkLog[k]);                         // sist, så att larmet inte väntar på flashminnet
+  if (f) for (int i = 0; i < MAX_SMK; i++) if (smk[i].used && smk[i].code == code && !smk[i].frq) { smk[i].frq = f; saveSmk(); }
 }
 // En titt på 433,30 MHz: byt register, lyssna drygt två paket och gå tillbaka.
 static void smokePeek() {
@@ -827,6 +909,11 @@ static void smokePeek() {
   gpio_intr_disable((gpio_num_t)PIN_GDO2);
   ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE);
   for (size_t i = 0; i < sizeof(CC_SMK) / 2; i++) ccWrite(CC_SMK[i][0], CC_SMK[i][1]);
+  // Var tredje titt görs på den nominella frekvensen, så att en brandvarnare som avviker åt andra hållet
+  // också hörs. Sändningen räcker till fem tittar.
+  static uint8_t turn = 0;
+  int off = ++turn % 3 ? smkOff : 0, est = 0;
+  if (off) ccFreq(CC_F_SMK, off);
   uint32_t code = 0; uint8_t cmd = 0; bool hit = false; int peak = -138;
   if (ccGoto(CC_SRX)) {
     uint32_t t0 = micros();
@@ -837,6 +924,7 @@ static void smokePeek() {
       uint8_t n = ccStatus(0x3B);                        // RXBYTES
       if (n & 0x80) { ccGoto(CC_SRX); continue; }        // FIFO full
       if (n < SMK_LEN || ccStatus(0x3B) < SMK_LEN) { delayMicroseconds(60); continue; }
+      est = (int8_t)ccStatus(0x32);                      // FREQEST, 1,587 kHz per steg
       uint8_t b[SMK_LEN];
       ccSelect(); SPI.transfer(0xFF); for (int i = 0; i < SMK_LEN; i++) b[i] = SPI.transfer(0); ccDeselect();
       hit = smokeDecode(b, code, cmd);
@@ -848,7 +936,7 @@ static void smokePeek() {
   ccGoto(CC_SRX);
   gpio_intr_enable((gpio_num_t)PIN_GDO2);
   if (peak >= dbgSmkPeak || now - dbgSmkPeakAt > 30000) { dbgSmkPeak = peak; dbgSmkPeakAt = now; }
-  if (hit) { SmkHit h = {code, cmd}; xQueueSend(smkQ, &h, 0); }
+  if (hit) { SmkHit h = {code, cmd, (int8_t)constrain((int)lroundf((off + est * 1.587f) / 2), -127, 127)}; xQueueSend(smkQ, &h, 0); }
 }
 static void smkTask(void *) {
   for (;;) {
@@ -860,7 +948,7 @@ static void smkTask(void *) {
 // Tar hand om det smkTask har hört. Anropas i loop() och i allt som håller loop() upptagen en längre stund.
 static void handleSmoke() {
   SmkHit h;
-  while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) onSmoke(h.code, h.cmd);
+  while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) onSmoke(h.code, h.cmd, h.off);
   handleMail();                                          // startar bara utskicket, det går i bakgrunden
   processAlarmTx();
 }
@@ -895,6 +983,147 @@ static int biltDecode(uint32_t code, uint16_t &sys, uint8_t &unit) {
   if (on >> n[4] & 1) return 1;
   if (off >> n[4] & 1) return 0;
   return -1;
+}
+
+// ----- Frekvensmätning (se FRQ_STEP) -----
+static int radioRssi();
+static uint8_t frqByte(int khz) { return (uint8_t)constrain(128 + (int)lroundf(khz / 2.0f), 1, 255); }
+static bool portalAdds() { return addAt && millis() - addAt < 5000; }
+
+// Mitten av ett svep. v = högsta signalstyrkan per mätpunkt i dBm. Flankerna räknas 8 dB under toppen, och
+// avståndet mellan dem måste stämma med filtrets bredd. Annars var det störningar eller så tystnade sändaren.
+static bool frqCentre(const int16_t *v, int &khz) {
+  int top = 0, lo = 0;
+  for (int i = 1; i < FRQ_N; i++) { if (v[i] > v[top]) top = i; if (v[i] < v[lo]) lo = i; }
+  if (v[top] - v[lo] < 14) return false;                 // för svagt över bruset
+  float lim = v[top] - 8.0f;
+  int a = top, b = top;
+  while (a > 0 && v[a - 1] >= lim) a--;
+  while (b < FRQ_N - 1 && v[b + 1] >= lim) b++;
+  if (a == 0 || b == FRQ_N - 1) return false;            // flanken ligger utanför svepet
+  float x = a - (v[a] - lim) / (float)(v[a] - v[a - 1]);
+  float y = b + (v[b] - lim) / (float)(v[b] - v[b + 1]);
+  float w = (y - x) * FRQ_STEP;
+  if (w < 85 || w > 190) return false;
+  khz = (int)lroundf(((x + y) / 2 - FRQ_N / 2) * FRQ_STEP);
+  return true;
+}
+// En mätpunkt. Radion släpps mellan punkterna, så att brandvarnarna hörs som vanligt under mätningen.
+static int16_t frqPoint(int khz, int best, uint8_t proto) {
+  // FSK-läge, eftersom medelvärdet för RSSI då går att göra kort nog för en puls på 260 us
+  static const uint8_t R[][2] = { {0x00, 0x2E}, {0x10, 0xC7}, {0x12, 0x00}, {0x19, 0x00}, {0x1B, 0x03}, {0x1C, 0x00}, {0x1D, 0x80} };
+  RadioLock lk;
+  ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE);
+  for (size_t i = 0; i < sizeof(R) / 2; i++) ccWrite(R[i][0], R[i][1]);
+  ccFreq(CC_F_OOK, khz);
+  if (!ccGoto(CC_SRX)) return -138;
+  // Lyssna längre än sändarens längsta tystnad: 4 ms för Nexus, 2,3 ms för Biltema. Nexa är tyst 10,4 ms
+  // mellan paketen, så där förlängs punkten bara när den ser svag ut.
+  uint32_t t0 = micros(), us = proto == PROTO_BILT ? 4000 : 6000;
+  int16_t pk = -138;
+  for (;;) {
+    uint32_t t = micros() - t0;
+    if (t > us && (proto != PROTO_NEXA || t > 12500 || pk >= best - 8)) break;
+    int v = radioRssi();
+    if (t > 400 && v > pk) pk = v;
+  }
+  return pk;
+}
+static bool frqMeasure(uint8_t proto, int &khz) {
+  bool was = txBusy, ok = false; txBusy = true;          // avkodarna vilar under mätningen
+  int c[FRQ_SWEEPS], n = 0, best = -138;
+  for (int s = 0; s < FRQ_SWEEPS && !ok; s++) {
+    int16_t v[FRQ_N]; int m; bool stop = false;
+    for (int i = 0; i < FRQ_N; i++) {
+      int p = s & 1 ? FRQ_N - 1 - i : i;                 // vartannat svep baklänges
+      v[p] = frqPoint((p - FRQ_N / 2) * FRQ_STEP, best, proto);
+      if (v[p] > best) best = v[p];
+      if (smkQ && uxQueueMessagesWaiting(smkQ)) { stop = true; break; }     // brandlarm går före
+    }
+    if (stop) break;
+    if (!frqCentre(v, m)) continue;
+    for (int i = 0; i < n && !ok; i++) if (abs(c[i] - m) <= FRQ_AGREE) { khz = (c[i] + m) / 2; ok = true; }
+    c[n++] = m;
+  }
+  { RadioLock lk; ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccOokRegs(); ccGoto(CC_SRX); }
+  txBusy = was;
+  return ok;
+}
+static uint32_t senKey(uint8_t code, uint8_t ch) { return (uint32_t)code << 2 | ch; }
+static bool devKey(int i, uint32_t &key) {               // koden på den fjärrkontroll som enheten delar kod med
+  if (dev[i].proto == PROTO_NEXA) { key = dev[i].code; return true; }
+  uint16_t sys; uint8_t un;
+  for (int k = 0; k < BILT_CODES; k++) if (cod[i].on[k] && biltDecode(cod[i].on[k], sys, un) >= 0) { key = sys; return true; }
+  return false;
+}
+static FrqLog *frqFind(uint8_t proto, uint32_t key) {
+  for (int i = 0; i < FRQ_LOG; i++) if (frqLog[i].ok && frqLog[i].proto == proto && frqLog[i].key == key) return &frqLog[i];
+  return nullptr;
+}
+static uint8_t frqGet(uint8_t proto, uint32_t key) {      // uppmätt nu eller sparad hos något med samma kod
+  FrqLog *l = frqFind(proto, key); uint32_t k;
+  if (l && l->frq) return l->frq;
+  for (int i = 0; i < MAX_INP; i++) if (inp[i].used && inp[i].frq && inp[i].proto == proto && inp[i].code == key) return inp[i].frq;
+  for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && dev[i].frq && dev[i].proto == proto && devKey(i, k) && k == key) return dev[i].frq;
+  if (proto == PROTO_NEXUS) for (int i = 0; i < MAX_SEN; i++) if (sen[i].used && sen[i].frq && senKey(sen[i].code, sen[i].ch) == key) return sen[i].frq;
+  return 0;
+}
+// Går igenom allt som är tillagt med den här koden. f = 0: säg bara om något saknar frekvens. Annars: spara f där.
+static bool frqKnown(uint8_t proto, uint32_t key, uint8_t f) {
+  bool d = false, n = false, s = false; uint32_t k;
+  for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && !dev[i].frq && dev[i].proto == proto && devKey(i, k) && k == key) { d = true; dev[i].frq = f; }
+  for (int i = 0; i < MAX_INP; i++) if (inp[i].used && !inp[i].frq && inp[i].proto == proto && inp[i].code == key) { n = true; inp[i].frq = f; }
+  if (proto == PROTO_NEXUS) for (int i = 0; i < MAX_SEN; i++) if (sen[i].used && !sen[i].frq && senKey(sen[i].code, sen[i].ch) == key) { s = true; sen[i].frq = f; }
+  if (f) { if (d) saveDev(); if (n) saveInp(); if (s) saveSen(); }
+  return d || n || s;
+}
+// Anropas när ett paket har bekräftats och sändningen troligen pågår än. Sant om en mätning gjordes.
+static bool frqHeard(uint8_t proto, uint32_t key) {
+  if (!radioOk || txBusy || capState == 1 || capState == 2) return false;
+  bool adds = portalAdds(), known = frqKnown(proto, key, 0);
+  if (!adds && !known) return false;                     // grannars sändare mäts bara medan portalen lyssnar
+  uint32_t now = millis();
+  FrqLog *l = frqFind(proto, key);
+  if (!l) {
+    l = &frqLog[0];
+    for (int i = 0; i < FRQ_LOG; i++) { if (!frqLog[i].ok) { l = &frqLog[i]; break; } if (now - frqLog[i].at > now - l->at) l = &frqLog[i]; }
+    *l = {1, proto, 0, 0, key, now};
+  }
+  l->at = now;
+  if (!l->frq) l->frq = frqGet(proto, key);
+  if (l->frq) { if (known) frqKnown(proto, key, l->frq); return false; }
+  if (!adds && l->tries >= FRQ_TRIES) return false;
+  if (txTail != txHead || alTail != alHead) return false;   // en regel har något att sända: lampan ska inte vänta
+  int khz;
+  if (frqMeasure(proto, khz)) { l->frq = frqByte(khz); frqKnown(proto, key, l->frq); }
+  else if (l->tries < 255) l->tries++;
+  return true;
+}
+// Ställer mottagaren efter det som är uppmätt. Anropas i loop().
+static void handleTune() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (!radioOk || now - last < 200) return;
+  last = now;
+  int lo = 1000, hi = -1000; bool all = true;
+  auto add = [&](uint8_t f) { int k = f ? frqKhz(f) : 0; if (!f) all = false; if (k < lo) lo = k; if (k > hi) hi = k; };
+  for (int i = 0; i < MAX_INP; i++) if (inp[i].used) add(inp[i].frq);
+  for (int i = 0; i < MAX_SEN; i++) if (sen[i].used) add(sen[i].frq);
+  for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && dev[i].frq) add(dev[i].frq);   // utan frq är det oftast gatewayens egen kod
+  int off = 0, bw = 325;
+  if (lo <= hi && !portalAdds()) {
+    off = constrain((lo + hi) / 2, -120, 120);
+    int need = 2 * (max(hi - off, off - lo) + FRQ_MARGIN);
+    if (all) bw = need <= 203 ? 203 : need <= 232 ? 232 : need <= 270 ? 270 : 325;
+  }
+  if (off != ookOff || bw != ookBw) {
+    RadioLock lk;
+    ookOff = off; ookBw = bw;
+    ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccOokRegs(); ccGoto(CC_SRX);
+  }
+  lo = 1000; hi = -1000;
+  for (int i = 0; i < MAX_SMK; i++) if (smk[i].used) add(smk[i].frq);
+  smkOff = lo > hi || (smkAddAt && now - smkAddAt < 5000) ? 0 : constrain((lo + hi) / 2, -50, 50);
 }
 
 static void onRf(uint32_t raw) {
@@ -966,7 +1195,6 @@ static void handleSenRules() {
   }
   if (dirty) saveSRule();
 }
-static int radioRssi();
 static void onNexus(uint64_t raw) {
   Reading m;
   if (!nexusDecode(raw, m)) return;
@@ -989,6 +1217,8 @@ static void handleNexus() {
   if (c == last && now - lastAt < 400) {                 // kräver två likadana paket i rad
     if (c == evt && now - evtAt < 800) evtAt = now;      // samma sändning
     else { evt = c; evtAt = now; onNexus(c); }
+    Reading m;
+    if (nexusDecode(c, m) && frqHeard(PROTO_NEXUS, senKey(m.code, m.ch))) evtAt = millis();
   }
   last = c; lastAt = now;
 }
@@ -1001,6 +1231,8 @@ static void handleRx() {
     if (c && c == bLast && now - bLastAt < 400) {        // kräver två likadana paket i rad
       if (c == bEvt && now - bEvtAt < 800) bEvtAt = now; // samma knapptryckning
       else { bEvt = c; bEvtAt = now; onBilt(c); }
+      uint16_t sys; uint8_t un;
+      if (biltDecode(c, sys, un) >= 0 && frqHeard(PROTO_BILT, sys)) bEvtAt = millis();
     }
     bLast = c; bLastAt = now;
   }
@@ -1009,6 +1241,7 @@ static void handleRx() {
   if (raw == lastRaw && now - lastRawAt < 400) {         // kräver två likadana paket i rad
     if (raw == lastEvt && now - lastEvtAt < 800) lastEvtAt = now;   // samma knapptryckning
     else { lastEvt = raw; lastEvtAt = now; onRf(raw); }
+    if (frqHeard(PROTO_NEXA, raw >> 6)) lastEvtAt = millis();
   }
   lastRaw = raw; lastRawAt = now;
 }
@@ -1166,6 +1399,7 @@ static void hRoot() {
   server.sendHeader("Cache-Control", "no-cache");
   server.send_P(200, "text/html", apMode ? SETUP_HTML : APP_HTML);
 }
+static void frqJson(String &o, uint8_t f, int base) { o += ",\"f\":"; o += f ? base + frqKhz(f) : 0; }   // kHz, 0 = inte uppmätt
 static void readingJson(String &o, const Reading &m) {
   o += ",\"t\":"; o += (int)m.temp; o += ",\"h\":"; o += m.hum; o += ",\"b\":"; o += m.batt;
 }
@@ -1203,7 +1437,7 @@ static void hState() {
     if (!first) o += ',';
     first = false;
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, sen[i].name);
-    if (adm) { o += ",\"code\":"; o += sen[i].code; o += ",\"ch\":"; o += sen[i].ch; }
+    if (adm) { o += ",\"code\":"; o += sen[i].code; o += ",\"ch\":"; o += sen[i].ch; frqJson(o, sen[i].frq, FRQ_OOK); }
     o += ",\"age\":"; o += senVal[i].ok ? (int)((millis() - senVal[i].at) / 1000) : -1;
     readingJson(o, senVal[i]); o += '}';
   }
@@ -1213,7 +1447,7 @@ static void hState() {
     if (!first) o += ',';
     first = false;
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, smk[i].name);
-    if (adm) { char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smk[i].code); o += ",\"code\":\""; o += h; o += "\""; }
+    if (adm) { char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smk[i].code); o += ",\"code\":\""; o += h; o += "\""; frqJson(o, smk[i].frq, FRQ_SMK); }
     o += ",\"age\":"; o += smkSeen[i] ? (int)((millis() - smkSeen[i]) / 1000) : -1;
     o += ",\"al\":"; o += smkAl[i].on; o += ",\"cmd\":"; o += smkAl[i].cmd; o += ",\"at\":"; o += smkAl[i].at; o += ",\"ml\":"; o += mailSt[i]; o += '}';
   }
@@ -1225,6 +1459,7 @@ static void hState() {
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, dev[i].name);
     o += ",\"type\":"; o += dev[i].type; o += ",\"proto\":"; o += dev[i].proto;
     if (adm && dev[i].proto == PROTO_BILT) { o += ",\"con\":\""; codesStr(o, cod[i].on); o += "\",\"coff\":\""; codesStr(o, cod[i].off); o += "\""; }
+    if (adm) { frqJson(o, dev[i].frq, FRQ_OOK); o += ",\"tf\":"; o += FRQ_OOK + frqTx(dev[i].proto, dev[i].frq); }   // tf: sändfrekvens
     o += ",\"code\":"; o += adm ? dev[i].code : 0;
     o += ",\"unit\":"; o += dev[i].unit; o += ",\"fav\":"; o += dev[i].fav;
     o += ",\"on\":"; o += dev[i].on; o += ",\"level\":"; o += dev[i].level; o += '}';
@@ -1246,7 +1481,7 @@ static void hState() {
     first = false;
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, inp[i].name);
     o += ",\"proto\":"; o += inp[i].proto; o += ",\"code\":"; o += inp[i].code; o += ",\"unit\":"; o += inp[i].unit;
-    o += ",\"last\":"; o += inpLast[i] ? (int)((millis() - inpLast[i]) / 1000) : -1; o += '}';
+    o += ",\"last\":"; o += inpLast[i] ? (int)((millis() - inpLast[i]) / 1000) : -1; frqJson(o, inp[i].frq, FRQ_OOK); o += '}';
   }
   o += "],\"rule\":["; first = true;
   for (int i = 0; adm && i < MAX_RULE; i++) {
@@ -1357,10 +1592,13 @@ static void hDevSave() {
   if (id < 0) { for (int i = 0; i < MAX_DEV; i++) if (!dev[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler enheter."); return; } memset(&dev[id], 0, sizeof(Device)); dev[id].level = 15; }
   else if (id >= MAX_DEV || !dev[id].used) { sendErr("Enheten finns inte."); return; }
   Device &d = dev[id];
+  uint32_t k0 = 0, k1 = 0; uint8_t p0 = d.proto; bool h0 = d.used && devKey(id, k0);
   d.used = 1; setName(d.name, sizeof(d.name), server.arg("name"));
   d.proto = bilt ? PROTO_BILT : PROTO_NEXA;
   d.type = (!bilt && argInt("type", 0)) ? 1 : 0; d.code = code; d.unit = bilt ? 0 : constrain(argInt("unit", 0), 0, 15); d.fav = argInt("fav", 0) ? 1 : 0;
   cod[id] = nc; codIdx[id] = 0;
+  bool h1 = devKey(id, k1);                              // kopierad från en fjärrkontroll: ta med dess frekvens
+  if (!h1 || !h0 || k0 != k1 || p0 != d.proto) { d.frq = 0; if (h1) d.frq = frqGet(d.proto, k1); }
   saveDev(); saveCod();
   if (bilt) {                                            // kom ihåg vilka färdiga koder som har delats ut
     uint32_t was = biltUsed; uint16_t sys; uint8_t un;
@@ -1431,13 +1669,15 @@ static void hInpSave() {
   if (bilt) {
     if (code > 0xFFFF || !(unit == 12 || unit == 5 || unit == 14 || unit == 7 || unit == BILT_ALL)) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
   } else if (code < 1 || code > 0x3FFFFFF) { sendErr("Tryck på Lyssna och använd sändaren först."); return; }
-  if (id < 0) { for (int i = 0; i < MAX_INP; i++) if (!inp[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sändare."); return; } inpLast[id] = 0; }
+  if (id < 0) { for (int i = 0; i < MAX_INP; i++) if (!inp[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sändare."); return; } inpLast[id] = 0; inp[id].frq = 0; }
   else if (id >= MAX_INP || !inp[id].used) { sendErr("Sändaren finns inte."); return; }
   for (int i = 0; i < MAX_INP; i++)                      // På och Av på samma knapp är en och samma sändare
     if (i != id && inp[i].used && inp[i].proto == (bilt ? PROTO_BILT : PROTO_NEXA) && inp[i].code == code && inp[i].unit == unit) {
       sendErr("Knappen finns redan som sändare. På och Av hör till samma sändare: välj Slår på eller Slår av i regeln."); return;
     }
   Input &x = inp[id];
+  uint8_t f = frqGet(bilt ? PROTO_BILT : PROTO_NEXA, code);
+  if (f || x.code != code || x.proto != (bilt ? PROTO_BILT : PROTO_NEXA)) x.frq = f;
   x.used = 1; setName(x.name, sizeof(x.name), server.arg("name")); x.code = code; x.unit = constrain(unit, 0, 15);
   x.proto = bilt ? PROTO_BILT : PROTO_NEXA;
   saveInp(); sendOk();
@@ -1454,13 +1694,14 @@ static void hInpDel() {
 static void hSenHeard() {
   if (need(true) < 0) return;
   uint32_t now = millis();
+  addAt = now | 1;
   String o = "{\"heard\":["; bool first = true;
   for (int i = 0; i < SEN_LOG; i++) {
     if (!senLog[i].ok || now - senLog[i].at > 300000) continue;
     if (!first) o += ',';
     first = false;
     o += "{\"code\":"; o += senLog[i].code; o += ",\"ch\":"; o += senLog[i].ch; o += ",\"rssi\":"; o += (int)senLog[i].rssi;
-    o += ",\"age\":"; o += (int)((now - senLog[i].at) / 1000); readingJson(o, senLog[i]); o += '}';
+    o += ",\"age\":"; o += (int)((now - senLog[i].at) / 1000); readingJson(o, senLog[i]); frqJson(o, frqGet(PROTO_NEXUS, senKey(senLog[i].code, senLog[i].ch)), FRQ_OOK); o += '}';
   }
   o += "]}";
   sendJson(200, o);
@@ -1480,6 +1721,8 @@ static void hSenSave() {
     memset(&senVal[id], 0, sizeof(Reading));
     for (int i = 0; i < SEN_LOG; i++) if (senLog[i].ok && senLog[i].code == code && senLog[i].ch == ch) senVal[id] = senLog[i];
   }
+  uint8_t f = frqGet(PROTO_NEXUS, senKey(code, ch));
+  if (f) x.frq = f;                                      // annars gäller den gamla: Byt ID är oftast samma sensor med nytt batteri
   x.used = 1; x.code = code; x.ch = ch; setName(x.name, sizeof(x.name), server.arg("name"));
   saveSen(); sendOk();
 }
@@ -1525,13 +1768,14 @@ static void hSRuleDel() {
 static void hSmkHeard() {
   if (need(true) < 0) return;
   uint32_t now = millis();
+  smkAddAt = now | 1;
   String o = "{\"heard\":["; bool first = true;
   for (int i = 0; i < SMK_LOG; i++) {
     if (!smkLog[i].ok || now - smkLog[i].at > 600000) continue;
     if (!first) o += ',';
     first = false;
     char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smkLog[i].code);
-    o += "{\"code\":\""; o += h; o += "\",\"cmd\":"; o += smkLog[i].cmd; o += ",\"age\":"; o += (int)((now - smkLog[i].at) / 1000); o += '}';
+    o += "{\"code\":\""; o += h; o += "\",\"cmd\":"; o += smkLog[i].cmd; o += ",\"age\":"; o += (int)((now - smkLog[i].at) / 1000); frqJson(o, smkFrq(smkLog[i]), FRQ_SMK); o += '}';
   }
   o += "]}";
   sendJson(200, o);
@@ -1548,7 +1792,8 @@ static void hSmkSave() {
   Smoke &x = smk[id];
   if (!x.used || x.code != code) {                       // testet som användes för att lägga till ska inte larma
     smkSeen[id] = 0; memset(&smkAl[id], 0, sizeof(SmokeAl)); saveSmkAl();
-    for (int i = 0; i < SMK_LOG; i++) if (smkLog[i].ok && smkLog[i].code == code) smkSeen[id] = smkLog[i].at;
+    x.frq = 0;
+    for (int i = 0; i < SMK_LOG; i++) if (smkLog[i].ok && smkLog[i].code == code) { smkSeen[id] = smkLog[i].at; x.frq = smkFrq(smkLog[i]); }
   }
   x.used = 1; x.code = code; setName(x.name, sizeof(x.name), server.arg("name"));
   saveSmk(); sendOk();
@@ -1653,9 +1898,38 @@ static void hRuleDel() {
   if (id >= 0 && id < MAX_RULE) { rule[id].used = 0; revertAt[id] = 0; saveRule(); }
   sendOk();
 }
+// Glöm en uppmätt frekvens. Nästa sändning från den mäts på nytt.
+static void hFrq() {
+  if (need(true) < 0) return;
+  String k = server.arg("k"); int id = argInt("id", -1);
+  uint8_t p = 0; uint32_t key = 0; bool rf = false;
+  if (k == "inp" && id >= 0 && id < MAX_INP && inp[id].used) {
+    p = inp[id].proto; key = inp[id].code; rf = true;
+  } else if (k == "dev" && id >= 0 && id < MAX_DEV && dev[id].used) {
+    p = dev[id].proto; rf = devKey(id, key);
+  } else if (k == "sen" && id >= 0 && id < MAX_SEN && sen[id].used) {
+    p = PROTO_NEXUS; key = senKey(sen[id].code, sen[id].ch); sen[id].frq = 0; saveSen();
+  } else if (k == "smk" && id >= 0 && id < MAX_SMK && smk[id].used) {
+    for (int i = 0; i < SMK_LOG; i++) if (smkLog[i].code == smk[id].code) smkLog[i].fn = 0;
+    smk[id].frq = 0; saveSmk();
+  } else { sendErr("Enheten finns inte."); return; }
+  if (rf) {                                              // allt som hör till samma fjärrkontroll
+    uint32_t x;
+    for (int i = 0; i < MAX_INP; i++) if (inp[i].used && inp[i].proto == p && inp[i].code == key) inp[i].frq = 0;
+    for (int i = 0; i < MAX_DEV; i++) if (dev[i].used && dev[i].proto == p && devKey(i, x) && x == key) dev[i].frq = 0;
+    saveInp(); saveDev();
+  }
+  FrqLog *l = k == "smk" ? nullptr : frqFind(p, key);
+  if (l) l->ok = 0;
+  sendOk();
+}
 static void hRx() {
   if (need(true) < 0) return;
+  addAt = millis() | 1;
   String o = "{\"seq\":"; o += rxSeq; o += ",\"code\":"; o += rxLastCode; o += ",\"unit\":"; o += rxLastUnit; o += ",\"on\":"; o += rxLastOn;
+  frqJson(o, frqGet(PROTO_NEXA, rxLastCode), FRQ_OOK);
+  uint16_t sys; uint8_t un; bool bk = bSeq && biltDecode(bLog[(bSeq - 1) % BLOG], sys, un) >= 0;
+  o += ",\"bfr\":"; o += bk && frqGet(PROTO_BILT, sys) ? FRQ_OOK + frqKhz(frqGet(PROTO_BILT, sys)) : 0;
   o += ",\"bseq\":"; o += bSeq; o += ",\"b\":[";              // Biltema: de senaste koderna, äldst först
   uint32_t n = bSeq < BLOG ? bSeq : BLOG;
   for (uint32_t k = 0; k < n; k++) { if (k) o += ','; o += bLog[(bSeq - n + k) % BLOG]; }
@@ -1706,6 +1980,7 @@ static void hRadio() {
   o += ",\"bs\":"; o += (uint32_t)dbgBiltSync; o += ",\"bf\":"; o += (uint32_t)dbgBiltFrames;
   o += ",\"xf\":"; o += (uint32_t)dbgNexusFrames;
   o += ",\"sf\":"; o += dbgSmkFrames; o += ",\"sb\":"; o += dbgSmkBad; o += ",\"sp\":"; o += dbgSmkPeak;
+  o += ",\"rf\":"; o += FRQ_OOK + ookOff; o += ",\"bw\":"; o += ookBw; o += ",\"srf\":"; o += FRQ_SMK + smkOff;
   o += ",\"rxSeq\":"; o += rxSeq; o += ",\"bseq\":"; o += bSeq;
   o += ",\"rmt\":"; o += rmtOk ? "true" : "false"; o += ",\"txSeq\":"; o += txSeq; o += '}';
   sendJson(200, o);
@@ -1868,6 +2143,7 @@ static void webInit() {
   server.on("/", HTTP_GET, hRoot);
   server.on("/api/state", HTTP_GET, hState);
   server.on("/api/rx", HTTP_GET, hRx);
+  server.on("/api/frq", HTTP_POST, hFrq);
   server.on("/api/radio", HTTP_GET, hRadio);
   server.on("/api/cap", HTTP_GET, hCap);
   server.on("/api/cap", HTTP_POST, hCapStart);
@@ -1994,6 +2270,7 @@ void loop() {
   pollBoot();
   handleRx();
   handleNexus();
+  handleTune();
   handleSenRules();
   handleCap();
   processTx();
