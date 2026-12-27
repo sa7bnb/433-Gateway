@@ -257,10 +257,12 @@ const frqBox=(f,how)=>`<label>Frekvens</label><div class="code"><span id="ftx">$
 <p class="hint" style="margin:8px 0 0" id="fhi" ${f?'hidden':''}>${how}</p>`;
 function frqBtn(k,id){const b=$('#bfrq',df);if(b)b.onclick=async()=>{b.disabled=true;const r=await api('/api/frq',{k,id});if(!r||!r.ok){b.disabled=false;return toast((r&&r.err)||'Det gick inte.')}b.hidden=true;$('#ftx',df).textContent='Inte uppmätt';$('#fhi',df).hidden=false;load()}}
 const degC=t=>(t/10).toFixed(1).replace('.',',').replace('-','−')+' °C';
+// Telldus/Proove F007TPH: ID:t rymmer kanalen från mikrobrytarna och om det är givaren i lådan (7) eller proben (8).
+const isTp=ch=>ch==16;
 const senOld=x=>x.age<0?S.up>SEN_OLD:x.age>SEN_OLD;
 function senRow(x,full){
 const old=senOld(x);
-const st=old?`${x.age<0?'Inte hörd sedan start':'Inte hörd på '+ago(x.age)}${full?'. Har du bytt batteri? Välj Byt ID.':''}`:x.age<0?'Väntar på första mätningen':'Uppdaterad för '+ago(x.age)+' sedan';
+const st=old?`${x.age<0?'Inte hörd sedan start':'Inte hörd på '+ago(x.age)}${!full?'':isTp(x.ch)?'. Kontrollera batteriet. Har du ändrat kanal? Välj Byt ID.':'. Har du bytt batteri? Välj Byt ID.'}`:x.age<0?'Väntar på första mätningen':'Uppdaterad för '+ago(x.age)+' sedan';
 return `<div class="row ${old?'old':''}" data-id="${x.id}">
 <div class="nm"><b>${esc(x.name)}</b><small class="${old?'al':''}">${st}</small>${x.age>=0&&!x.b?'<small class="al">Lågt batteri</small>':''}</div>
 <div class="val">${x.age<0?'–':degC(x.t)}${x.age>=0&&x.h?`<small>${x.h} % fukt</small>`:''}</div>
@@ -296,7 +298,7 @@ return `<h1>Enheter</h1>
 ${S.dev.length?`<div class="${S.admin?'list':'grid'}">${S.dev.map(d=>devRow(d,S.admin)).join('')}</div>`:'<p>En enhet är en mottagare som gatewayen styr, till exempel ett Nexa-uttag eller en dimmer.</p>'}
 ${S.admin?`<div class="bar"><button class="btn" data-a="newdev">Lägg till enhet</button></div>
 <h2>Sensorer</h2>
-<p class="hint">Temperatursensor som stöds: Biltema art.nr 84-0815. Andra sensorer med protokollet Nexus kan också fungera.</p>
+<p class="hint">Temperatursensorer som stöds: Biltema art.nr 84-0815 och Telldus/Proove F007TPH. Andra sensorer med protokollet Nexus eller Fine Offset WH2 kan också fungera.</p>
 ${S.sen.length?`<div class="list">${S.sen.map(x=>senRow(x,true)).join('')}</div>`:''}
 <div class="bar"><button class="btn q" data-a="newsen">Lägg till sensor</button></div>
 <h2>Brandvarnare</h2>
@@ -588,7 +590,7 @@ const kv=$('#rkv',df),tx=$('#rtx',df);let b=null,mx=-200,quiet=0;
 const r=await api('/api/radio');
 if(r&&r.state!=null&&kv.isConnected){
 b=b||r;mx=Math.max(mx,r.rssi);quiet=r.eps?0:quiet+1;
-const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs,xf=r.xf-b.xf,sf=r.sf-b.sf;
+const nf=r.nf-b.nf,ns=r.ns-b.ns,bf=r.bf-b.bf,bs=r.bs-b.bs,xf=r.xf-b.xf,tp=r.tp-b.tp,sf=r.sf-b.sf;
 kv.innerHTML=`<dt>Radiokrets</dt><dd>${r.ok?'Svarar, version '+r.ver:'Svarar inte'}</dd>
 <dt>Läge</dt><dd>${r.state==13?'Tar emot':'Tar inte emot (läge '+r.state+')'}</dd>
 <dt>Signalstyrka</dt><dd>${r.rssi} dBm, högst ${mx} dBm</dd>
@@ -597,11 +599,12 @@ kv.innerHTML=`<dt>Radiokrets</dt><dd>${r.ok?'Svarar, version '+r.ver:'Svarar int
 <dt>Nexa</dt><dd>${nf} paket, ${ns} startpulser</dd>
 <dt>Biltema</dt><dd>${bf} paket, ${bs} synkpulser</dd>
 <dt>Nexus</dt><dd>${xf} paket</dd>
+<dt>Telldus-sensor</dt><dd>${tp} paket</dd>
 <dt>Brandvarnare</dt><dd>${sf} träffar, ${r.sb-b.sb} felaktiga paket. Starkaste signal på 433,30 MHz senaste 30 s: ${r.sp} dBm</dd>
 <dt>Sändare</dt><dd>${r.rmt?'Hårdvarutimer':'Programstyrd (reserv)'}, ${r.txSeq} sändningar</dd>`;
 tx.textContent=!r.ok?'Radiomodulen svarar inte. Kontrollera SCK, MISO, MOSI, CSN och matningen.'
 :r.state!=13?'Radion står inte i mottagningsläge.'
-:nf+bf+xf+sf>0?'Paket tas emot. Mottagningen fungerar.'
+:nf+bf+xf+tp+sf>0?'Paket tas emot. Mottagningen fungerar.'
 :quiet>=3?'Inga flanker kommer in. Kontrollera ledningen från GDO2 på radiomodulen till D4.'
 :'Radion lyssnar men har inte känt igen något paket än. Tryck på en knapp på fjärrkontrollen.';
 }
@@ -655,18 +658,18 @@ $('#wbl',df).hidden=!b;$('#fblim',df).disabled=!b;$('#lvlw',df).hidden=val('fact
 $('#fwhat',df).onchange=$('#fdir',df).onchange=()=>{const d=val('fwhat')==1?[[65,60],[40,45]]:[[25,23],[5,7]],y=d[val('fdir')];$('#flim',df).value=y[0];$('#fblim',df).value=y[1];sync()};
 $('#fact',df).onchange=$('#fback',df).onchange=sync;sync();
 }
-const senTxt=(c,ch)=>`ID ${c}, kanal ${ch+1}`;
+const senTxt=(c,ch)=>!isTp(ch)?`ID ${c}, kanal ${ch+1}`:(c>>7&&((c&15)==7||(c&15)==8))?`Telldus, kanal ${(c>>4&7)+1}, ${(c&15)==7?'inbyggd givare':'prob på sladd'}`:`Telldus, ID ${c}`;
 // Lägg till sensor, ändra namn och Byt ID. Listan visar det gatewayen har hört de senaste fem minuterna.
 function senDlg(x){
 const n=!x;x=x||{id:-1,name:'',code:-1,ch:0};
 let sel=n?'':x.code+':'+x.ch;
 openDlg(n?'Ny sensor':'Ändra sensor',`
 <label for="fname">Namn</label><input id="fname" type="text" maxlength="30" required value="${esc(x.name)}" placeholder="Till exempel Balkongen">
-${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 84-0815.</p>':''}
-${n?'':`<label>Sensor</label><div class="code"><span id="stx">${senTxt(x.code,x.ch)}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`+frqBox(x.f,'Mäts automatiskt någon av de närmaste gångerna sensorn sänder, ungefär en gång i minuten.')}
+${n?'<p class="hint" style="margin:8px 0 0">Stöds: Biltema art.nr 84-0815 och Telldus/Proove F007TPH. F007TPH visas som två sensorer, givaren i lådan och proben på sladden. Lägg till den du vill ha, eller båda.</p>':''}
+${n?'':`<label>Sensor</label><div class="code"><span id="stx">${senTxt(x.code,x.ch)}</span><button type="button" class="lnk" id="bswap">Byt ID</button></div>`+(isTp(x.ch)?'':frqBox(x.f,'Mäts automatiskt någon av de närmaste gångerna sensorn sänder, ungefär en gång i minuten.'))}
 <div id="spw" ${n?'':'hidden'}><label id="splb">${n?'Välj sensor':'Välj sensorns nya ID'}</label><div class="pick" id="sp" role="radiogroup" aria-labelledby="splb"></div>
 <p class="hint" id="sph" style="margin:8px 0 0" aria-live="polite">Lyssnar. Sensorn sänder ungefär en gång i minuten, och direkt när du sätter i batterierna.</p>
-<p class="hint" style="margin:8px 0 0">${n?'Grannars sensorer kan också synas. Jämför temperaturen, eller ta ur och sätt i batterierna: då får sensorn ett nytt ID som hamnar överst.':'Sensorn får ett nytt ID vid varje batteribyte. Den som hördes senast står överst. Namnet behålls.'}</p></div>`,
+<p class="hint" style="margin:8px 0 0">${n?'Grannars sensorer kan också synas. Jämför temperaturen, eller ta ur och sätt i batterierna: då hamnar den överst. En Telldus-sensor känns igen på kanalen som är ställd med mikrobrytarna.':isTp(x.ch)?'En Telldus-sensor behåller sitt ID vid batteribyte. Det ändras bara om du ställer om kanalen med mikrobrytarna. Namnet behålls.':'Sensorn får ett nytt ID vid varje batteribyte. Den som hördes senast står överst. Namnet behålls.'}</p></div>`,
 ()=>{if(!sel)return{ok:false,err:'Välj en sensor i listan.'};const p=sel.split(':');return api('/api/sen/save',{id:x.id,name:val('fname'),code:p[0],ch:p[1]})},
 n?null:()=>api('/api/sen/del',{id:x.id}),null,n?'':`Ta bort sensorn ${x.name}? Sensorreglerna som använder den tas också bort.`);
 const box=$('#sp',df),rows={};

@@ -16,6 +16,10 @@
     v1.02 2026-12-27  Mäter varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens när den
                       läggs till, och ställer in mottagaren efter de uppmätta (se FRQ_STEP).
                       Sänder till uttagen på fjärrkontrollens uppmätta frekvens.
+    v1.03 2026-12-27  Temperatur- och fuktsensorer från Telldus/Proove: F007TPH med inbyggd givare och prob
+                      på sladd, FT007TH och andra med samma protokoll (se SEN_FINE).
+    v1.04 2026-12-27  En titt efter brandvarnare som har väntat på ett Telldus-paket tas igen: nästa titt
+                      kommer lika mycket tidigare (se smkTask).
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
@@ -23,7 +27,8 @@
     Biltema fjärrströmbrytare 35-0136 (protokollet GT-9000). Portalen räknar fram en ny
     kod till varje enhet, eller spelar in en riktig fjärrkontrolls koder (se BILT_T).
 
-  Temperatur- och fuktsensorer med protokollet Nexus-TH tas emot (se NEXUS_BITS).
+  Temperatur- och fuktsensorer med protokollet Nexus-TH tas emot (se NEXUS_BITS), och Telldus/Proove
+  F007TPH med släktingar (se SEN_FINE).
 
   Brandvarnare Biltema 21-8005 tas emot på 433,30 MHz (se SMK_EVERY). Gatewayen sänder aldrig till dem.
 
@@ -72,7 +77,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "1.02"
+#define FW_VERSION "1.04"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -139,6 +144,19 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 // Paketet upprepas ca nio gånger, ungefär en gång i minuten. Sensorn slumpar ett nytt ID vid
 // varje batteribyte. Kontrollsumma saknas, därför krävs två likadana paket och rimliga värden.
 #define NEXUS_BITS    36
+
+// ---------- Telldus/Proove F007TPH, temperatur och luftfuktighet ----------
+// Protokollet är Fine Offset WH2 (heter Fineoffset-TelldusProove i rtl_433), inte det som Ambient Weather
+// F007TH använder trots det lika namnet. Tiderna är uppmätta på rtl_433:s inspelningar av en F007TPH: OOK.
+//   Puls 450-600 us = 1, 1450 us = 0, mellanrum alltid ca 1000 us
+// 8 eller 9 ettor, sedan 40 bitar, högsta biten först: 4 typ (alltid 4), 8 ID, 1 minustecken,
+// 11 temperatur i tiondels grader, 8 luftfuktighet i procent (255 = saknas), 8 CRC (polynom 0x31).
+// ID:t slumpas inte utan ställs med mikrobrytarna i sensorn: 1, tre bitar kanal (0 = kanal 1), och sist 7 för
+// den inbyggda givaren eller 8 för proben på sladden, som saknar fukt. F007TPH hörs alltså som två sensorer.
+// Batteristatus sänds inte. I inspelningarna kommer paketet bara en gång, därför räcker ett paket när
+// kontrollsumman stämmer. Av samma skäl mäts inte sensorns frekvens: sändningen är slut när den är tolkad.
+#define SEN_FINE      16         // Sensor.ch och Reading.ch för de här sensorerna, 0-3 är Nexus-kanaler
+#define FINE_WAIT     120        // ms: så länge får ett påbörjat paket skjuta upp en titt efter brandvarnare
 
 // ---------- Biltema brandvarnare 21-8005 ----------
 // Uppmätt med RTL-SDR på två brandvarnare: 2-FSK på 433,30 MHz, 100 kbit/s. Efter växlande ettor och
@@ -211,7 +229,7 @@ struct User    { uint8_t used, admin, all, rsv; char name[24]; uint8_t salt[16];
 struct Session { uint8_t used, user, rsv[2]; uint8_t token[16]; };
 struct Config  { uint32_t magic; char ssid[33]; char pass[65]; char tz[48]; float lat, lon; };
 struct Sha256  { uint32_t h[8]; uint8_t buf[64]; uint32_t len; uint64_t total; };
-struct Sensor  { uint8_t used, code, ch, frq; char name[32]; };   // code: sensorns slumpade ID, ch: 0-3
+struct Sensor  { uint8_t used, code, ch, frq; char name[32]; };   // code: sensorns ID, ch: 0-3 eller SEN_FINE
 // Sensorregel: what 0 temperatur, 1 fukt; dir 0 över, 1 under; gränserna i tiondelar (grader eller procent).
 // back: gör motsatsen när värdet har passerat blim. active sparas, så att en omstart inte tappar en fläkt som går.
 struct SenRule { uint8_t used, en, sen, what, dir, dev, act, lvl, back, active, rsv[2]; int16_t lim, blim; };
@@ -305,8 +323,11 @@ static volatile bool     bReady = false;   // Biltema-paket
 static volatile uint32_t bRaw = 0;
 static volatile bool     nReady = false;   // Nexus-paket
 static volatile uint64_t nRaw = 0;
+static volatile bool     fReady = false;   // Telldus-paket
+static volatile uint64_t fRaw = 0;
+static volatile uint8_t  fCount = 0;       // bitar hittills i det paket som tas emot
 // Räknare till "Testa mottagning": flanker på GDO2, startpulser och hela paket per protokoll
-static volatile uint32_t dbgEdges = 0, dbgNexaSync = 0, dbgNexaFrames = 0, dbgBiltSync = 0, dbgBiltFrames = 0, dbgNexusFrames = 0;
+static volatile uint32_t dbgEdges = 0, dbgNexaSync = 0, dbgNexaFrames = 0, dbgBiltSync = 0, dbgBiltFrames = 0, dbgNexusFrames = 0, dbgFineFrames = 0;
 static uint32_t dbgEps = 0;
 // Råinspelning: pulslängder från GDO2. capState: 0 vila, 1 väntar på signal, 2 spelar in, 3 klar, 4 ingen signal kom
 #define CAP_N 400
@@ -587,17 +608,18 @@ static void processTx() {
 }
 
 // =====================================================================
-//  Mottagning, Nexa, Biltema och Nexus (avbrott på GDO2)
+//  Mottagning, Nexa, Biltema, Nexus och Telldus-sensorer (avbrott på GDO2)
 // =====================================================================
 static void IRAM_ATTR rxIsr() {
   static uint32_t last = 0, val = 0, hi = 0, bval = 0;
   static uint8_t  count = 0, prevW = 0, bcount = 0;
   static bool     sync = false, highOk = false, bsync = false;
   static uint64_t nval = 0; static uint8_t ncount = 0;
+  static uint64_t fval = 0; static uint32_t lo = 0;
   uint32_t now = micros();
   uint32_t dur = now - last;
   last = now;
-  if (txBusy) { sync = false; bsync = false; ncount = 0; return; }
+  if (txBusy) { sync = false; bsync = false; ncount = 0; fCount = 0; return; }
   dbgEdges++;
   if (capState == 2) {                                   // råinspelning: längden på perioden som just tog slut
     if (capN == 0) capFirstHigh = !gpio_get_level((gpio_num_t)PIN_GDO2);
@@ -608,8 +630,22 @@ static void IRAM_ATTR rxIsr() {
     hi = dur;
     highOk = (dur > 100 && dur < 700);
     if (!highOk) sync = false;
+    // Telldus: pulsens längd är biten. Den tolkas redan här, eftersom sista pulsen inte följs av något
+    // mellanrum med känd längd. lo = mellanrummet före pulsen.
+    bool f1 = dur > 250 && dur < 800, f0 = dur > 1150 && dur < 1800;
+    if (!f1 && !f0) { fCount = 0; return; }
+    if (lo < 700 || lo > 1300) fCount = 0;               // paketets första puls
+    if (!fCount) fval = 0;
+    fval = (fval << 1) | (f1 ? 1 : 0);
+    if (fCount < 255) fCount = fCount + 1;
+    if (fCount >= 48 && ((fval >> 36) & 0xFFF) == 0xFF4) {    // åtta ettor och typ 4
+      fCount = 0;
+      dbgFineFrames++;
+      if (!fReady) { fRaw = fval & 0xFFFFFFFFFFULL; fReady = true; }
+    }
     return;
   }
+  lo = dur;
   // Stigande flank: ett lågt mellanrum är slut. hi = pulsen före, dur = mellanrummet.
   // Biltema: kort puls + 6T = synk, kort puls + långt mellanrum = 1, lång puls + kort mellanrum = 0.
   bool ps = hi > 180 && hi < 650, pl = hi > 800 && hi < 1500;
@@ -939,9 +975,13 @@ static void smokePeek() {
   if (hit) { SmkHit h = {code, cmd, (int8_t)constrain((int)lroundf((off + est * 1.587f) / 2), -127, 127)}; xQueueSend(smkQ, &h, 0); }
 }
 static void smkTask(void *) {
+  int late = 0;                                          // ms som förra titten fick vänta på ett Telldus-paket
   for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(SMK_EVERY));
+    vTaskDelay(pdMS_TO_TICKS(SMK_EVERY - late));         // väntan tas igen, så att tittarna blir lika många
     for (int i = 0; i < 40 && capState == 2; i++) vTaskDelay(pdMS_TO_TICKS(20));   // råinspelning får högst 0,8 s
+    // Ett Telldus-paket är 100 ms långt och upprepas inte: låt ett påbörjat bli klart, högst
+    // FINE_WAIT. Brandvarnarens sändning på 1540 ms räcker ändå till minst fyra tittar, som utan väntan.
+    for (late = 0; late < FINE_WAIT && fCount >= 6; late += 10) vTaskDelay(pdMS_TO_TICKS(10));
     smokePeek();
   }
 }
@@ -1049,7 +1089,7 @@ static bool frqMeasure(uint8_t proto, int &khz) {
   txBusy = was;
   return ok;
 }
-static uint32_t senKey(uint8_t code, uint8_t ch) { return (uint32_t)code << 2 | ch; }
+static uint32_t senKey(uint8_t code, uint8_t ch) { return (uint32_t)code << 8 | ch; }
 static bool devKey(int i, uint32_t &key) {               // koden på den fjärrkontroll som enheten delar kod med
   if (dev[i].proto == PROTO_NEXA) { key = dev[i].code; return true; }
   uint16_t sys; uint8_t un;
@@ -1162,6 +1202,22 @@ static bool nexusDecode(uint64_t raw, Reading &m) {
   m.temp = t; m.hum = h; m.rssi = 0; m.at = 0;
   return true;
 }
+// Tolkar ett Telldus-paket: 40 bitar från och med typen.
+static bool fineDecode(uint64_t raw, Reading &m) {
+  uint8_t crc = 0;
+  for (int i = 4; i >= 0; i--) {                         // med kontrollsumman inräknad blir resultatet 0
+    crc ^= (uint8_t)(raw >> (8 * i));
+    for (int k = 0; k < 8; k++) crc = crc & 0x80 ? (crc << 1) ^ 0x31 : crc << 1;
+  }
+  if (crc || ((raw >> 36) & 15) != 4) return false;
+  int t = (int)((raw >> 16) & 0x7FF); if ((raw >> 27) & 1) t = -t;
+  uint8_t h = (raw >> 8) & 0xFF;
+  if (h == 255) h = 0;                                   // proben saknar fuktmätning
+  if (t < -400 || t > 700 || h > 100) return false;
+  m.ok = 1; m.code = (raw >> 28) & 0xFF; m.batt = 1; m.ch = SEN_FINE;
+  m.temp = t; m.hum = h; m.rssi = 0; m.at = 0;
+  return true;
+}
 // ----- Sensorregler -----
 static void srEnd(SenRule &x) {                          // villkoret gäller inte längre
   x.active = 0;
@@ -1195,11 +1251,7 @@ static void handleSenRules() {
   }
   if (dirty) saveSRule();
 }
-static void onNexus(uint64_t raw) {
-  Reading m;
-  if (!nexusDecode(raw, m)) return;
-  int rs = -128;                                         // sändningen pågår än: högsta värdet är pulserna
-  for (int i = 0; i < 12; i++) { int v = radioRssi(); if (v > rs) rs = v; delayMicroseconds(250); }
+static void onReading(Reading &m, int rs) {              // rs: signalstyrka i dBm
   m.rssi = constrain(rs, -128, 0); m.at = millis();
   rxSeqSen++; rxLedUntil = m.at + 120;
   int k = -1;                                            // samma sensor, annars tom plats, annars den äldsta
@@ -1208,6 +1260,30 @@ static void onNexus(uint64_t raw) {
   if (k < 0) { k = 0; for (int i = 1; i < SEN_LOG; i++) if (m.at - senLog[i].at > m.at - senLog[k].at) k = i; }
   senLog[k] = m;
   for (int i = 0; i < MAX_SEN; i++) if (sen[i].used && sen[i].code == m.code && sen[i].ch == m.ch) { senVal[i] = m; senRules(i, m); }
+}
+static void onNexus(uint64_t raw) {
+  Reading m;
+  if (!nexusDecode(raw, m)) return;
+  int rs = -128;                                         // sändningen pågår än: högsta värdet är pulserna
+  for (int i = 0; i < 12; i++) { int v = radioRssi(); if (v > rs) rs = v; delayMicroseconds(250); }
+  onReading(m, rs);
+}
+static void handleFine() {
+  static uint64_t last = 0; static uint32_t lastAt = 0; static int rs = -128;
+  if (!fReady) {                                         // signalstyrkan måste mätas medan paketet kommer in
+    uint8_t n = fCount;
+    if (n < 6) rs = -128;
+    else if (n >= 12) { int v = radioRssi(); if (v > rs) rs = v; }
+    return;
+  }
+  uint64_t c = fRaw; fReady = false;
+  int r = rs; rs = -128;
+  uint32_t now = millis();
+  Reading m;
+  if (!fineDecode(c, m)) return;
+  if (c == last && now - lastAt < 800) { lastAt = now; return; }     // upprepning i samma sändning
+  last = c; lastAt = now;
+  onReading(m, r);
 }
 static void handleNexus() {
   static uint64_t last = 0, evt = 0; static uint32_t lastAt = 0, evtAt = 0;
@@ -1711,7 +1787,7 @@ static void hSenSave() {
   if (need(true) < 0) return;
   int id = argInt("id", -1), code = argInt("code", -1), ch = argInt("ch", -1);
   if (server.arg("name").length() == 0) { sendErr("Ange ett namn."); return; }
-  if (code < 0 || code > 255 || ch < 0 || ch > 3) { sendErr("Välj en sensor i listan."); return; }
+  if (code < 0 || code > 255 || ch < 0 || (ch > 3 && ch != SEN_FINE)) { sendErr("Välj en sensor i listan."); return; }
   for (int i = 0; i < MAX_SEN; i++)
     if (i != id && sen[i].used && sen[i].code == code && sen[i].ch == ch) { sendErr("Sensorn är redan tillagd."); return; }
   if (id < 0) { for (int i = 0; i < MAX_SEN; i++) if (!sen[i].used) { id = i; break; } if (id < 0) { sendErr("Det går inte att lägga till fler sensorer."); return; } memset(&sen[id], 0, sizeof(Sensor)); }
@@ -1723,6 +1799,7 @@ static void hSenSave() {
   }
   uint8_t f = frqGet(PROTO_NEXUS, senKey(code, ch));
   if (f) x.frq = f;                                      // annars gäller den gamla: Byt ID är oftast samma sensor med nytt batteri
+  if (ch == SEN_FINE) x.frq = 0;                         // mäts inte
   x.used = 1; x.code = code; x.ch = ch; setName(x.name, sizeof(x.name), server.arg("name"));
   saveSen(); sendOk();
 }
@@ -1978,7 +2055,7 @@ static void hRadio() {
   o += ",\"eps\":"; o += dbgEps; o += ",\"edges\":"; o += (uint32_t)dbgEdges;
   o += ",\"ns\":"; o += (uint32_t)dbgNexaSync; o += ",\"nf\":"; o += (uint32_t)dbgNexaFrames;
   o += ",\"bs\":"; o += (uint32_t)dbgBiltSync; o += ",\"bf\":"; o += (uint32_t)dbgBiltFrames;
-  o += ",\"xf\":"; o += (uint32_t)dbgNexusFrames;
+  o += ",\"xf\":"; o += (uint32_t)dbgNexusFrames; o += ",\"tp\":"; o += (uint32_t)dbgFineFrames;
   o += ",\"sf\":"; o += dbgSmkFrames; o += ",\"sb\":"; o += dbgSmkBad; o += ",\"sp\":"; o += dbgSmkPeak;
   o += ",\"rf\":"; o += FRQ_OOK + ookOff; o += ",\"bw\":"; o += ookBw; o += ",\"srf\":"; o += FRQ_SMK + smkOff;
   o += ",\"rxSeq\":"; o += rxSeq; o += ",\"bseq\":"; o += bSeq;
@@ -2270,6 +2347,7 @@ void loop() {
   pollBoot();
   handleRx();
   handleNexus();
+  handleFine();
   handleTune();
   handleSenRules();
   handleCap();
