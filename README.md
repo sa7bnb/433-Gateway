@@ -39,8 +39,15 @@ Aktuell version: **v1.02** (firmware), **v1.0** (kretskort)
 
 Den här sidan är den korta versionen: vad som behövs för att bygga, flasha och komma igång.
 
+## Stöd projektet
+
+Ska du beställa kretskort? Använd gärna min länk till JLCPCB: **<https://jlcpcb.com/?from=REIMTPRFMUML>**
+
+Det är en värvningslänk. När du använder den stöttar du mig, så att jag kan göra fler roliga kretsar, program och kretskort. Tack!
+
 ## Innehåll
 
+- [Stöd projektet](#stöd-projektet)
 - [Funktioner](#funktioner-i-v102)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
