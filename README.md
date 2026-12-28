@@ -438,18 +438,6 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 > [!IMPORTANT]
 > Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet, frekvensjusteringen och repeatern ur portalen.
 
-I v1.0 var `web_ui.h` genererad. Redigera källfilerna i mappen `web` och bygg om:
-
-```
-python3 build_web_ui.py
-```
-
-| Fil | Innehåll |
-|---|---|
-| `web/app.html` | Portalen: inloggning, Hem, Enheter, Scheman, Automationer, Inställningar |
-| `web/setup.html` | Sidan som visas i åtkomstpunktsläge |
-| `433-Gateway/web_ui.h` | Genereras från de två filerna ovan |
-
 ## Kända begränsningar
 
 - Repeatern är provad i simulering med två enheter, men inte på hårdvara. Hur mycket den förbättrar räckvidden är inte uppmätt.
