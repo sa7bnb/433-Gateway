@@ -20,6 +20,9 @@
                       på sladd, FT007TH och andra med samma protokoll (se SEN_FINE).
     v1.04 2026-12-27  En titt efter brandvarnare som har väntat på ett Telldus-paket tas igen: nästa titt
                       kommer lika mycket tidigare (se smkTask).
+    v1.05 2026-12-28  Repeater: en andra enhet med samma firmware, 433-repeater.local, blir en extra antenn åt
+                      huvudenheten över WiFi (se LNK_PORT).
+                      Rättat: Nexa-koderna sändes utan sina 32 bitar (se nexaFrame).
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
@@ -64,6 +67,7 @@
 */
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <NetworkClientSecure.h>
 #include <WebServer.h>
 #include <DNSServer.h>
@@ -77,7 +81,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "1.04"
+#define FW_VERSION "1.05"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -86,6 +90,8 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define HOSTNAME   "433-Gateway"
 #define MDNS_NAME  "433-gateway"
 #define AP_SSID    "433-Gateway"
+#define RPT_HOST   "433-Repeater"          // samma tre namn när enheten är repeater
+#define RPT_MDNS   "433-repeater"
 
 // ---------- Pinnar ----------
 // GPIO-nummer per krets i stället för D-namnen, så att firmwaren går att kompilera både med
@@ -207,6 +213,38 @@ static const char FW_TAG[] = "433GW-FW:" FW_VERSION ";";
 #define FRQ_SMK       433301
 #define PROTO_NEXUS   2          // bara i FrqLog
 
+// ---------- Repeater ----------
+// En andra enhet med samma firmware kan ställas in som repeater. Den är då bara en extra antenn: allt den hör
+// skickas över WiFi till huvudenheten, och huvudenhetens kommandon sänds ut från båda. Enheter, regler, scheman,
+// larm och mejl finns bara i huvudenheten.
+//   Länk:   UDP på LNK_PORT. Repeatern ropar ut sig på nätverket (HELLO) och huvudenheten svarar (WELCOME).
+//     Alla paket är signerade med HMAC-SHA256. Nyckeln räknas fram ur en kod på tolv tecken som huvudenheten
+//     visar och som skrivs in i repeatern; den skickas aldrig. Varje anslutning får en egen nyckel av två
+//     slumptal, och paketen är numrerade, så ett inspelat paket går inte att spela upp igen.
+//     Innehållet är inte krypterat. Det är samma koder som sänds öppet på 433 MHz.
+//   Sändning: först huvudenheten, sedan repeatern, aldrig samtidigt, eftersom en mottagare som hör båda annars
+//     inte hör någon. Till en dimmer sänds På som en ljusnivå, för ett På till en dimmer som redan lyser
+//     startar på många modeller en upp- och nedreglering.
+//   Mottagning: hör båda samma tryck räknas det en gång (rfHeard). Det den ena enheten sänder hörs av den andra
+//     och ska inte räknas alls (echoHit).
+//   Fjärrkontroller: ett tryck som ena enheten hör sänds ut från den andra när knappen har släppts, så att det
+//     inte krockar med fjärrkontrollens egen sändning. Det gäller bara koder som finns som enhet eller sändare,
+//     inte grannars, och inte dimrar, av samma skäl som ovan. Ett nyare kommando stryker det som väntar.
+//   Brandvarnarna har förtur även här: båda enheterna lyssnar var för sig, och en hörd brandvarnare skickas före
+//     allt annat och på nytt tills huvudenheten har svarat, även om kontakten har varit bruten en stund.
+#define LNK_PORT      4330
+#define LNK_VER       1
+#define LNK_PING      2000       // ms mellan livstecknen
+#define LNK_LOST      7000       // ms utan svar innan länken räknas som bruten
+#define LNK_EVQ       16         // händelser som väntar på kvittens i repeatern
+#define LNK_MAC       16         // byte av signaturen som skickas med
+#define LNK_SMK_KEEP  600000UL   // ms som en hörd brandvarnare sparas om huvudenheten inte svarar
+#define RF_QUIET      300        // ms tystnad innan en knapp räknas som släppt
+#define RELAY_WAIT    600        // ms tystnad innan trycket sänds vidare, så att ett snabbt På och Av hinner höras först
+#define ECHO_MS       1500       // ms efter en egen sändning som samma kod räknas som eko
+#define CODE_LEN      12
+enum { EV_START = 1, EV_END, EV_SEN, EV_FRQ, EV_SMK };   // händelser från repeatern, se lnkEvent()
+
 // ---------- Gränser ----------
 #define MAX_SEN   8
 #define MAX_SRULE 16
@@ -242,7 +280,14 @@ struct MailCfg  { uint8_t on, rsv; uint16_t port; char host[64], user[72], pass[
 struct MailPend { uint8_t on, cmd, rsv[2]; uint32_t at; char name[32]; };   // brandlarm som ska mejlas, sparas
 struct MailJob  { MailCfg c; MailPend p; int slot, res; uint32_t gen; char msg[120]; };   // slot -1 = testmejl
 struct SmkHit  { uint32_t code; uint8_t cmd; int8_t off; };   // off: avvikelse i steg om 2 kHz
-struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts, dev; };   // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar)
+// kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar), 4 Nexa som det hördes (code = 32 bitar)
+// where: 1 härifrån, 2 från repeatern, 3 båda. rel: ett fjärrtryck som sänds vidare
+struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts, dev, where, rel; };
+struct RptCfg  { uint8_t role, on, norelay, rsv; uint8_t key[32]; };   // role 1 = den här enheten är repeater. on: nyckel finns
+struct Press   { uint8_t ok, proto, seen, open, rel; uint32_t raw, last[2], openAt; };   // ett tryck. seen: bit 0 hört här, bit 1 av repeatern
+struct Echo    { uint8_t ok, proto, busy; uint32_t raw, at; };
+struct LnkEv   { uint8_t ok, type, len, tries; uint32_t id, at, next; uint8_t d[8]; };   // repeaterns händelser
+struct LnkTx   { uint8_t on, ack, left; uint32_t id, t0, next; int tf; TxCmd c; };        // kommandot som repeatern håller på med
 
 static Device  dev[MAX_DEV];
 static Codes   cod[MAX_DEV];               // Biltema-koder, samma index som dev
@@ -275,6 +320,30 @@ static int     ookOff = 0, ookBw = 325;    // mottagarens läge på 433,92: avvi
 static volatile int smkOff = 0;            // och på 433,30
 static uint32_t addAt = 0, smkAddAt = 0;   // millis när portalen senast lyssnade efter en ny enhet, 0 = aldrig
 static Reading senLog[SEN_LOG];            // allt som hörts, en rad per ID och kanal
+
+static RptCfg   rpt;
+static WiFiUDP  udp;
+static bool     lnkOpen = false, lnkSess = false, lnkPend = false;   // sess: gällande nyckel finns, pend: ny väntar på första paketet
+static uint8_t  lnkS[32], lnkP[32], lnkRn[8], lnkMn[8];
+static uint32_t lnkTxN = 0, lnkRxN = 0, lnkRxAt = 0, lnkId = 0;
+static IPAddress lnkIp, lnkPIp;
+static char     lnkFw[9] = "";
+static int8_t   lnkRssi = 0; static uint8_t lnkRadio = 0;
+static uint32_t lnkHeard = 0;              // antal händelser som repeatern har skickat
+static Press    press[6];
+static Echo     echo[8];
+static LnkEv    lnkEv[LNK_EVQ];
+static LnkTx    rTx;
+static uint32_t rfTxEnd = 0;               // millis när någon av enheterna senast slutade sända
+static uint32_t rfTxFrom = 0;              // millis när den sändningen, eller raden av sändningar, började
+static uint32_t wantKey = 0, wantAt = 0; static uint8_t wantProto = 0;   // sändare som huvudenheten vill ha uppmätt
+static bool isRpt() { return rpt.role == 1; }
+static bool linkUp() { return lnkSess && millis() - lnkRxAt < LNK_LOST; }
+static void linkPoll();
+static void lnkQueue(uint8_t type, const uint8_t *d, uint8_t len, uint32_t at);
+static void lnkSmoke(uint32_t code, uint8_t cmd, int8_t off);
+static void relayCancel(uint8_t proto, uint32_t raw);
+static int  biltDecode(uint32_t code, uint16_t &sys, uint8_t &unit);
 
 static WebServer   server(80);
 static DNSServer   dns;
@@ -356,6 +425,7 @@ static void saveSmk()  { prefs.putBytes("smk",  smk,   sizeof(smk)); }
 static void saveSmkAl() { prefs.putBytes("smka", smkAl, sizeof(smkAl)); }
 static void saveMail()  { prefs.putBytes("mail",  &mailCfg, sizeof(mailCfg)); }
 static void saveMailP() { prefs.putBytes("mailp", mailP, sizeof(mailP)); }
+static void saveRpt()   { prefs.putBytes("rpt",  &rpt, sizeof(rpt)); }
 static void saveCfg()  { prefs.putBytes("cfg",  &cfg,  sizeof(cfg)); }
 
 static void loadAll() {
@@ -367,6 +437,15 @@ static void loadAll() {
   loadBlob("srule", srule, sizeof(srule));
   loadBlob("smk", smk, sizeof(smk));     loadBlob("smka", smkAl, sizeof(smkAl));
   loadBlob("mail", &mailCfg, sizeof(mailCfg)); loadBlob("mailp", mailP, sizeof(mailP));
+  loadBlob("rpt", &rpt, sizeof(rpt));
+  if (isRpt()) {
+    // En repeater styr inget själv. Det som fanns i enheten ligger kvar i flashminnet, orört, och kommer
+    // tillbaka om den görs till huvudenhet igen. Portalens anrop som sparar sådant finns inte i repeatern.
+    memset(dev, 0, sizeof(dev));   memset(cod, 0, sizeof(cod));     memset(sch, 0, sizeof(sch));
+    memset(inp, 0, sizeof(inp));   memset(rule, 0, sizeof(rule));   memset(sen, 0, sizeof(sen));
+    memset(srule, 0, sizeof(srule)); memset(smk, 0, sizeof(smk));   memset(smkAl, 0, sizeof(smkAl));
+    memset(&mailCfg, 0, sizeof(mailCfg)); memset(mailP, 0, sizeof(mailP));
+  }
   for (int i = 0; i < MAX_SMK; i++) if (mailP[i].on) mailSt[i] = 1;
   if (cfg.magic != CFG_MAGIC) {
     memset(&cfg, 0, sizeof(cfg));
@@ -501,13 +580,14 @@ static size_t nexaFrame(rmt_data_t *s, uint32_t code, uint8_t unit, uint8_t kind
   auto sym = [&](uint16_t lowUs) {
     s[n].level0 = 1; s[n].duration0 = NEXA_T; s[n].level1 = 0; s[n].duration1 = lowUs; n++;
   };
-  auto bit = [&](bool b) { if (b) { sym(NEXA_T * 5); sym(NEXA_T); } else { sym(NEXA_T); sym(NEXA_T * 5); } };
+  auto put = [&](bool b) { if (b) { sym(NEXA_T * 5); sym(NEXA_T); } else { sym(NEXA_T); sym(NEXA_T * 5); } };
   sym(NEXA_T * 10 + NEXA_T / 2);                         // start
-  for (int i = 25; i >= 0; i--) bit((code >> i) & 1);
-  bit(false);                                            // gruppbit
-  if (kind == 2) { sym(NEXA_T); sym(NEXA_T); } else bit(kind == 1);
-  for (int i = 3; i >= 0; i--) bit((unit >> i) & 1);
-  if (kind == 2) for (int i = 3; i >= 0; i--) bit((level >> i) & 1);
+  if (kind == 4) { for (int i = 31; i >= 0; i--) put((code >> i) & 1); sym(NEXA_T * 40); return n; }   // hela paketet som det hördes
+  for (int i = 25; i >= 0; i--) put((code >> i) & 1);
+  put(false);                                            // gruppbit
+  if (kind == 2) { sym(NEXA_T); sym(NEXA_T); } else put(kind == 1);
+  for (int i = 3; i >= 0; i--) put((unit >> i) & 1);
+  if (kind == 2) for (int i = 3; i >= 0; i--) put((level >> i) & 1);
   sym(NEXA_T * 40);                                      // stopp och paus
   return n;                                              // 66 eller 74 symboler
 }
@@ -540,19 +620,22 @@ static int frqTx(uint8_t proto, uint8_t own) {
   return n ? sum / n : 0;
 }
 static int txOffset(const TxCmd &c) {
-  uint8_t own = 0, proto = c.kind == 3 ? PROTO_BILT : PROTO_NEXA;
+  uint8_t own = 0, proto = c.kind == 3 ? PROTO_BILT : PROTO_NEXA, un; uint16_t sys;
+  uint32_t nx = c.kind == 4 ? c.code >> 6 : c.code;
+  if (c.rel)                                             // sändaren som trycket kom från
+    for (int i = 0; i < MAX_INP && !own; i++)
+      if (inp[i].used && inp[i].proto == proto && (proto == PROTO_NEXA ? inp[i].code == nx : (biltDecode(c.code, sys, un) >= 0 && inp[i].code == sys))) own = inp[i].frq;
   for (int i = 0; i < MAX_DEV && !own; i++) {
     if (!dev[i].used || dev[i].proto != proto) continue;
-    bool hit = proto == PROTO_NEXA && dev[i].code == c.code;
+    bool hit = proto == PROTO_NEXA && dev[i].code == nx;
     for (int k = 0; k < BILT_CODES && proto == PROTO_BILT; k++) if (cod[i].on[k] == c.code || cod[i].off[k] == c.code) hit = true;
     if (hit) own = dev[i].frq;
   }
   return frqTx(proto, own);
 }
-static void radioTx(const TxCmd &c) {
+static void radioTx(const TxCmd &c, int tf) {              // tf: avvikelse från 433,92 MHz i kHz
   rmt_data_t f[80];
   bool bilt = c.kind == 3;
-  int tf = txOffset(c);
   size_t n = bilt ? biltFrame(f, c.code) : nexaFrame(f, c.code, c.unit, c.kind, c.level);
   // Biltema-paketen har ingen paus emellan, så alla tolv läggs i en buffert och går ut i ett svep.
   // Annars hamnar programmets fördröjning mellan två anrop mitt i pulståget.
@@ -560,6 +643,8 @@ static void radioTx(const TxCmd &c) {
   bool was = txBusy;                                     // sant under en uppdatering, ska då förbli det
   txBusy = true;
   digitalWrite(PIN_LED_TX, HIGH);
+  // Ett fjärrtryck som sänds vidare görs kortare, så att fjärrens nästa tryck inte dränks av det.
+  uint8_t reps = c.rel ? (bilt ? BILT_REPEATS : NEXA_REPEATS) * 2 / 3 : bilt ? BILT_REPEATS : NEXA_REPEATS;
   for (uint8_t b = 0; b < c.bursts; b++) {
     {
     RadioLock lk;                                        // släpps mellan omgångarna, så att brandvarnarna hörs
@@ -568,8 +653,8 @@ static void radioTx(const TxCmd &c) {
       if (tf != ookOff) { ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccFreq(CC_F_OOK, tf); }     // uttagets frekvens
       ccGoto(CC_STX); delay(1);
     }
-    if (bilt) { sendFrame(biltBuf, n * BILT_REPEATS); delay(12); }   // tystnad efter sista paketet, som fjärren
-    else for (uint8_t r = 0; r < NEXA_REPEATS; r++) sendFrame(f, n);
+    if (bilt) { sendFrame(biltBuf, n * reps); delay(12); }   // tystnad efter sista paketet, som fjärren
+    else for (uint8_t r = 0; r < reps; r++) sendFrame(f, n);
     if (radioOk) {
       if (tf != ookOff) { ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccFreq(CC_F_OOK, ookOff); }
       ccGoto(CC_SRX);
@@ -580,31 +665,69 @@ static void radioTx(const TxCmd &c) {
   }
   txBusy = was;
   txSeq++;
-  txLedUntil = millis() + 60;
+  rfTxEnd = millis();
+  txLedUntil = rfTxEnd + 60;
+}
+
+// ----- Eko: det som den ena enheten sänder hörs av den andra -----
+static bool txRaw(const TxCmd &c, uint8_t &proto, uint32_t &raw) {        // paketet som mottagaren kommer att se
+  if (c.kind == 2) return false;                         // dimpaket avkodas inte
+  proto = c.kind == 3 ? PROTO_BILT : PROTO_NEXA;
+  raw = c.kind >= 3 ? c.code : c.code << 6 | (uint32_t)(c.kind == 1) << 4 | c.unit;
+  return true;
+}
+static void echoAdd(const TxCmd &c, bool busy, uint32_t ago = 0) {   // busy: sändningen pågår, annars slutade den för ago ms sedan
+  uint8_t p; uint32_t raw;
+  if (!rpt.on || !txRaw(c, p, raw)) return;
+  uint32_t now = millis(); int k = 0;
+  for (int i = 0; i < 8; i++) {
+    if (echo[i].ok && echo[i].proto == p && echo[i].raw == raw) { k = i; break; }
+    if (!echo[i].ok || (echo[k].ok && now - echo[i].at > now - echo[k].at)) k = i;
+  }
+  echo[k] = {1, p, (uint8_t)busy, raw, now - ago};
+}
+static bool echoHit(uint8_t proto, uint32_t raw, uint32_t age) {
+  uint32_t now = millis();
+  for (Echo &e : echo) if (e.ok && e.proto == proto && e.raw == raw && now - e.at < (e.busy ? 5000 : ECHO_MS) + age) return true;
+  return false;
 }
 
 static void queueTx(uint32_t code, uint8_t unit, uint8_t kind, uint8_t level, uint8_t bursts, uint8_t dv = 0xFF) {
+  // ett fjärrtryck som väntar på att sändas vidare får inte komma efteråt och ta tillbaka det här kommandot
+  relayCancel(kind == 3 ? PROTO_BILT : PROTO_NEXA, kind == 3 ? code : code << 6 | unit);
   if (alarmTx) {
     uint8_t nx = (alHead + 1) % TXQ;
     if (nx == alTail) return;
-    alq[alHead] = {code, unit, kind, level, bursts, dv}; alHead = nx;
+    alq[alHead] = {code, unit, kind, level, bursts, dv, 3, 0}; alHead = nx;
     // ett äldre kommando till samma enhet får inte sändas efteråt och ta tillbaka larmregelns läge
     for (uint8_t i = txTail; i != txHead; i = (i + 1) % TXQ) if (dv != 0xFF && txq[i].dev == dv) txq[i].bursts = 0;
     return;
   }
   uint8_t nx = (txHead + 1) % TXQ;
   if (nx == txTail) return;                              // kön full
-  txq[txHead] = {code, unit, kind, level, bursts, dv};
+  txq[txHead] = {code, unit, kind, level, bursts, dv, 3, 0};
   txHead = nx;
 }
+// Sänder ett kommando härifrån och lämnar det sedan till repeatern. Fortsättningen sköts i linkPoll().
+static void sendCmd(TxCmd c) {
+  bool r = (c.where & 2) && !isRpt() && linkUp();
+  if (r && c.kind == 1 && c.dev < MAX_DEV && dev[c.dev].used && dev[c.dev].type == 1) { c.kind = 2; c.level = dev[c.dev].level & 15; }
+  int tf = txOffset(c);
+  if (millis() - rfTxEnd > 100) rfTxFrom = millis();
+  if (c.where & 1) { echoAdd(c, true); radioTx(c, tf); echoAdd(c, false); }
+  if (!r || (c.bursts > 1 && smkQ && uxQueueMessagesWaiting(smkQ))) return;      // ett larm avbryter en parning
+  rTx.on = 1; rTx.ack = 0; rTx.left = c.bursts; rTx.id = ++lnkId; rTx.t0 = rTx.next = millis(); rTx.tf = tf; rTx.c = c; rTx.c.bursts = 1;
+  echoAdd(c, true);
+}
+// Nästa kommando i kö, larmreglernas först. Medan repeatern sänder väntar allt annat, högst ca 0,6 s.
 static void processAlarmTx() {
-  while (alTail != alHead) { TxCmd c = alq[alTail]; alTail = (alTail + 1) % TXQ; radioTx(c); }
+  while (alTail != alHead && !rTx.on) { TxCmd c = alq[alTail]; alTail = (alTail + 1) % TXQ; sendCmd(c); }
 }
 static void processTx() {
-  if (txTail == txHead || bootDownSince) return;
+  if (txTail == txHead || bootDownSince || rTx.on || alTail != alHead) return;
   TxCmd c = txq[txTail];
   txTail = (txTail + 1) % TXQ;
-  if (c.bursts) radioTx(c);
+  if (c.bursts) sendCmd(c);
 }
 
 // =====================================================================
@@ -853,10 +976,10 @@ static void mailTask(void *) {
   mailState = 2;
   vTaskDelete(nullptr);
 }
-static void queueMail(int i, uint8_t cmd) {
+static void queueMail(int i, uint8_t cmd, uint32_t age) {
   if (!mailCfg.on) { mailSt[i] = 0; return; }
   MailPend &p = mailP[i];
-  p.on = 1; p.cmd = cmd; p.at = timeValid() ? (uint32_t)time(nullptr) : 0; strlcpy(p.name, smk[i].name, sizeof(p.name));
+  p.on = 1; p.cmd = cmd; p.at = timeValid() ? (uint32_t)time(nullptr) - age / 1000 : 0; strlcpy(p.name, smk[i].name, sizeof(p.name));
   mailGen[i]++; mailTries[i] = 0; mailNext[i] = millis(); mailSt[i] = 1; mailAt[i] = millis();
   saveMailP();
 }
@@ -912,7 +1035,8 @@ static uint8_t smkFrq(const SmokeLog &l) {
   for (int i = 1; i < l.fn; i++) for (int j = i; j > 0 && a[j] < a[j - 1]; j--) { int8_t t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; }
   return (uint8_t)(128 + a[l.fn / 2]);
 }
-static void onSmoke(uint32_t code, uint8_t cmd, int8_t off) {
+// age: ms sedan den hördes, om repeatern har behövt vänta på kontakt
+static void onSmoke(uint32_t code, uint8_t cmd, int8_t off, uint32_t age = 0) {
   uint32_t now = millis() | 1;
   dbgSmkFrames++; rxSeqSen++; rxLedUntil = now + 120;
   int k = -1;
@@ -921,16 +1045,16 @@ static void onSmoke(uint32_t code, uint8_t cmd, int8_t off) {
   if (k < 0) { k = 0; for (int i = 1; i < SMK_LOG; i++) if (now - smkLog[i].at > now - smkLog[k].at) k = i; }
   if (!smkLog[k].ok || smkLog[k].code != code) smkLog[k].fn = 0;
   memmove(smkLog[k].f + 1, smkLog[k].f, 4); smkLog[k].f[0] = off; if (smkLog[k].fn < 5) smkLog[k].fn++;
-  smkLog[k].ok = 1; smkLog[k].code = code; smkLog[k].cmd = cmd; smkLog[k].at = now;
+  smkLog[k].ok = 1; smkLog[k].code = code; smkLog[k].cmd = cmd; smkLog[k].at = (now - age) | 1;
   for (int i = 0; i < MAX_SMK; i++) {
     if (!smk[i].used || smk[i].code != code || cmd == SMK_PAIR) continue;
-    bool fresh = !smkSeen[i] || now - smkSeen[i] > SMK_QUIET;
-    smkSeen[i] = now;
+    bool fresh = !smkSeen[i] || now - smkSeen[i] > SMK_QUIET + age;
+    if (!smkSeen[i] || now - smkSeen[i] > age) smkSeen[i] = (now - age) | 1;
     if (!fresh) continue;                                // samma larm, sändningen upprepas
     // ett mejl per larm, och en påminnelse om det larmar igen efter tio minuter utan att någon har kvitterat
-    if (!smkAl[i].on || now - mailAt[i] > 600000) queueMail(i, cmd);
+    if (!smkAl[i].on || now - mailAt[i] > 600000) queueMail(i, cmd, age);
     if (!smkAl[i].on) {
-      smkAl[i].on = 1; smkAl[i].cmd = cmd; smkAl[i].at = timeValid() ? (uint32_t)time(nullptr) : 0;
+      smkAl[i].on = 1; smkAl[i].cmd = cmd; smkAl[i].at = timeValid() ? (uint32_t)time(nullptr) - age / 1000 : 0;
       saveSmkAl();
     }
     smokeRules(i);
@@ -988,7 +1112,8 @@ static void smkTask(void *) {
 // Tar hand om det smkTask har hört. Anropas i loop() och i allt som håller loop() upptagen en längre stund.
 static void handleSmoke() {
   SmkHit h;
-  while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) onSmoke(h.code, h.cmd, h.off);
+  while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) { if (isRpt()) lnkSmoke(h.code, h.cmd, h.off); else onSmoke(h.code, h.cmd, h.off); }
+  linkPoll();                                            // det som repeatern har hört, eller i repeatern: skicka det
   handleMail();                                          // startar bara utskicket, det går i bakgrunden
   processAlarmTx();
 }
@@ -1117,11 +1242,7 @@ static bool frqKnown(uint8_t proto, uint32_t key, uint8_t f) {
   if (f) { if (d) saveDev(); if (n) saveInp(); if (s) saveSen(); }
   return d || n || s;
 }
-// Anropas när ett paket har bekräftats och sändningen troligen pågår än. Sant om en mätning gjordes.
-static bool frqHeard(uint8_t proto, uint32_t key) {
-  if (!radioOk || txBusy || capState == 1 || capState == 2) return false;
-  bool adds = portalAdds(), known = frqKnown(proto, key, 0);
-  if (!adds && !known) return false;                     // grannars sändare mäts bara medan portalen lyssnar
+static FrqLog *frqEntry(uint8_t proto, uint32_t key) {    // sändarens rad i frqLog, annars en ny på den äldstas plats
   uint32_t now = millis();
   FrqLog *l = frqFind(proto, key);
   if (!l) {
@@ -1130,17 +1251,44 @@ static bool frqHeard(uint8_t proto, uint32_t key) {
     *l = {1, proto, 0, 0, key, now};
   }
   l->at = now;
+  return l;
+}
+// Ska repeatern mäta den sändare som den just har hört? Huvudenheten mäter själv dem den hör.
+static bool frqWant(uint8_t proto, uint32_t key) {
+  bool adds = portalAdds(), known = frqKnown(proto, key, 0);
+  if (!adds && !known) return false;
+  FrqLog *l = frqEntry(proto, key);
   if (!l->frq) l->frq = frqGet(proto, key);
   if (l->frq) { if (known) frqKnown(proto, key, l->frq); return false; }
   if (!adds && l->tries >= FRQ_TRIES) return false;
-  if (txTail != txHead || alTail != alHead) return false;   // en regel har något att sända: lampan ska inte vänta
+  if (txTail != txHead || alTail != alHead || rTx.on) return false;       // vår egen sändning skulle mätas i stället
+  if (l->tries < 255) l->tries++;
+  return true;
+}
+// Anropas när ett paket har bekräftats och sändningen troligen pågår än. Sant om en mätning gjordes.
+static bool frqHeard(uint8_t proto, uint32_t key) {
+  if (!radioOk || txBusy || capState == 1 || capState == 2) return false;
+  bool adds = portalAdds(), known = frqKnown(proto, key, 0);
+  if (!adds && !known) return false;                     // grannars sändare mäts bara medan portalen lyssnar
+  FrqLog *l = frqEntry(proto, key);
+  if (!l->frq) l->frq = frqGet(proto, key);
+  if (l->frq) { if (known) frqKnown(proto, key, l->frq); return false; }
+  if (!adds && l->tries >= FRQ_TRIES) return false;
+  if (txTail != txHead || alTail != alHead || rTx.on) return false;   // en regel har något att sända: lampan ska inte vänta
   int khz;
   if (frqMeasure(proto, khz)) { l->frq = frqByte(khz); frqKnown(proto, key, l->frq); }
   else if (l->tries < 255) l->tries++;
   return true;
 }
 // Ställer mottagaren efter det som är uppmätt. Anropas i loop().
+static void setTune(int off, int bw) {
+  if (off == ookOff && bw == ookBw) return;
+  RadioLock lk;
+  ookOff = off; ookBw = bw;
+  ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccOokRegs(); ccGoto(CC_SRX);
+}
 static void handleTune() {
+  if (isRpt()) return;                                   // repeatern får sitt läge av huvudenheten
   static uint32_t last = 0;
   uint32_t now = millis();
   if (!radioOk || now - last < 200) return;
@@ -1156,11 +1304,7 @@ static void handleTune() {
     int need = 2 * (max(hi - off, off - lo) + FRQ_MARGIN);
     if (all) bw = need <= 203 ? 203 : need <= 232 ? 232 : need <= 270 ? 270 : 325;
   }
-  if (off != ookOff || bw != ookBw) {
-    RadioLock lk;
-    ookOff = off; ookBw = bw;
-    ccStrobe(CC_SIDLE); ccWait(CC_ST_IDLE); ccOokRegs(); ccGoto(CC_SRX);
-  }
+  setTune(off, bw);
   lo = 1000; hi = -1000;
   for (int i = 0; i < MAX_SMK; i++) if (smk[i].used) add(smk[i].frq);
   smkOff = lo > hi || (smkAddAt && now - smkAddAt < 5000) ? 0 : constrain((lo + hi) / 2, -50, 50);
@@ -1251,15 +1395,113 @@ static void handleSenRules() {
   }
   if (dirty) saveSRule();
 }
-static void onReading(Reading &m, int rs) {              // rs: signalstyrka i dBm
-  m.rssi = constrain(rs, -128, 0); m.at = millis();
-  rxSeqSen++; rxLedUntil = m.at + 120;
+static void onReading(Reading &m, int rs, uint32_t age = 0) {     // rs: signalstyrka i dBm
+  m.rssi = constrain(rs, -128, 0); m.at = millis() - age;
+  rxSeqSen++; rxLedUntil = millis() + 120;
+  if (isRpt()) {
+    uint8_t d[7] = {m.code, m.ch, m.batt, m.hum, (uint8_t)m.rssi, (uint8_t)m.temp, (uint8_t)(m.temp >> 8)};
+    lnkQueue(EV_SEN, d, 7, m.at);
+    return;
+  }
   int k = -1;                                            // samma sensor, annars tom plats, annars den äldsta
   for (int i = 0; i < SEN_LOG && k < 0; i++) if (senLog[i].ok && senLog[i].code == m.code && senLog[i].ch == m.ch) k = i;
   for (int i = 0; i < SEN_LOG && k < 0; i++) if (!senLog[i].ok) k = i;
   if (k < 0) { k = 0; for (int i = 1; i < SEN_LOG; i++) if (m.at - senLog[i].at > m.at - senLog[k].at) k = i; }
   senLog[k] = m;
   for (int i = 0; i < MAX_SEN; i++) if (sen[i].used && sen[i].code == m.code && sen[i].ch == m.ch) { senVal[i] = m; senRules(i, m); }
+}
+// ----- Tryck som hörs av två enheter -----
+static bool rfKey(uint8_t proto, uint32_t raw, uint32_t &key, uint8_t &unit, bool &grp) {
+  if (proto == PROTO_NEXA) { key = raw >> 6; unit = raw & 15; grp = (raw >> 5) & 1; return true; }
+  uint16_t sys; if (biltDecode(raw, sys, unit) < 0) return false;
+  key = sys; grp = unit == BILT_ALL;
+  return true;
+}
+// Hör två paket till samma knapp? På och Av är samma knapp.
+static bool rfSame(uint8_t proto, uint32_t a, uint32_t b) {
+  uint32_t ka, kb; uint8_t ua, ub; bool ga, gb;
+  if (!rfKey(proto, a, ka, ua, ga) || !rfKey(proto, b, kb, ub, gb)) return a == b;
+  return ka == kb && (ua == ub || ga || gb);
+}
+static void relayCancel(uint8_t proto, uint32_t raw) {
+  if (!rpt.on) return;
+  for (Press &p : press) if (p.ok && p.rel && p.proto == proto && rfSame(proto, p.raw, raw)) p.rel = 0;
+  for (uint8_t i = txTail; i != txHead; i = (i + 1) % TXQ)
+    if (txq[i].rel && (txq[i].kind == 3 ? PROTO_BILT : PROTO_NEXA) == proto && rfSame(proto, txq[i].code, raw)) txq[i].bursts = 0;
+}
+// Ska trycket sändas ut från den andra enheten? Bara tillagda koder, och aldrig till en dimmer.
+static bool relayable(uint8_t proto, uint32_t raw) {
+  uint32_t key; uint8_t un; bool grp, hit = false;
+  if (isRpt() || rpt.norelay || !linkUp() || !rfKey(proto, raw, key, un, grp)) return false;
+  for (int i = 0; i < MAX_DEV; i++) {
+    if (!dev[i].used || dev[i].proto != proto) continue;
+    bool m = proto == PROTO_NEXA && dev[i].code == key && (grp || dev[i].unit == un);
+    for (int k = 0; k < BILT_CODES && proto == PROTO_BILT; k++)
+      if ((cod[i].on[k] && rfSame(proto, cod[i].on[k], raw)) || (cod[i].off[k] && rfSame(proto, cod[i].off[k], raw))) m = true;
+    if (m && dev[i].type == 1) return false;
+    hit |= m;
+  }
+  for (int i = 0; i < MAX_INP; i++) if (inp[i].used && inp[i].proto == proto && inp[i].code == key && (grp || inp[i].unit == un)) hit = true;
+  return hit;
+}
+static Press *pressFind(uint8_t proto, uint32_t raw) {
+  for (Press &p : press) if (p.ok && p.proto == proto && p.raw == raw) return &p;
+  return nullptr;
+}
+// Ett paket har hörts av src: 0 den egna radion, 1 repeatern. start = ett nytt tryck enligt den som hörde det.
+// age = ms sedan dess. Varje tryck körs en gång: hör den andra enheten samma tryck, eller hörde den det nyss
+// utan att src har räknat det, är det samma. Annars har knappen tryckts en gång till.
+static void rfHeard(uint8_t proto, uint32_t raw, uint8_t src, bool start, uint32_t age) {
+  uint32_t now = millis(); uint8_t me = 1 << src, ot = 1 << !src;
+  Press *p = pressFind(proto, raw);
+  auto ago = [&](uint8_t k) { return now - p->last[k]; };
+  if (p && !start && (!(p->seen & me) || ago(src) > 1000 + age)) start = true;       // det förra trycket räknades aldrig
+  if (!p) start = true;
+  bool fire = false;
+  if (start) {
+    bool same = p && (p->seen & ot) && ((src == 0 && p->open) || ago(!src) < 500 + age || (!(p->seen & me) && ago(!src) < 1000 + age));
+    // Knappen hölls inne medan enheterna själva sände, till exempel för regeln som trycket startade.
+    if (p && (p->seen & me) && (int32_t)(rfTxFrom - p->last[src]) < 400 && (int32_t)(now - age - rfTxEnd) < 350) same = true;
+    if (!same) {
+      relayCancel(proto, raw);                           // ett äldre tryck på samma knapp gäller inte längre
+      if (!p) { p = &press[0]; for (Press &x : press) if (!x.ok || (p->ok && now - max(x.last[0], x.last[1]) > now - max(p->last[0], p->last[1]))) p = &x; }
+      *p = {1, proto, 0, 0, relayable(proto, raw), raw, {now, now}, now};
+      fire = true;
+    }
+    p->seen |= me;
+  }
+  p->last[src] = now - age;
+  if (src) { p->open = 1; p->openAt = now; }
+  if (fire) { if (proto == PROTO_BILT) onBilt(raw); else onRf(raw); }
+}
+// Knappen är släppt: sänd trycket från den enhet som inte hörde det. Hörde båda det sänder båda, eftersom
+// mottagarna ofta hör sämre än gatewayen.
+static void handleRelay() {
+  if (isRpt()) return;                                   // repeatern sänder bara på begäran
+  uint32_t now = millis();
+  for (Press &p : press) {
+    if (!p.ok) continue;
+    if (p.open && now - p.openAt > 10000) p.open = 0;    // slutet kom aldrig fram
+    if (!p.rel || p.open || rTx.on || now - rfTxEnd < RELAY_WAIT) continue;
+    if (((p.seen & 1) && now - p.last[0] < RELAY_WAIT) || ((p.seen & 2) && now - p.last[1] < RELAY_WAIT)) continue;
+    p.rel = 0;
+    uint8_t nx = (txHead + 1) % TXQ;
+    if (nx == txTail) continue;
+    txq[txHead] = {p.raw, 0, (uint8_t)(p.proto == PROTO_BILT ? 3 : 4), 0, 1, 0xFF, (uint8_t)((p.seen & 2 ? 1 : 0) | (p.seen & 1 ? 2 : 0)), 1};
+    txHead = nx;
+  }
+}
+static void lnkPress(uint8_t proto, uint32_t raw, bool start);
+static bool lnkMeasure(uint8_t proto, uint32_t key);
+// Ett bekräftat paket från den egna radion. Sant om sändarens frekvens mättes, för då har tiden gått.
+static bool rfLocal(uint8_t proto, uint32_t raw, bool start) {
+  uint32_t key; uint8_t un; bool grp, ok = rfKey(proto, raw, key, un, grp);
+  if (isRpt()) { lnkPress(proto, raw, start); return ok && lnkMeasure(proto, key); }
+  if (rpt.on && echoHit(proto, raw, 0)) return false;    // repeaterns sändning
+  rfHeard(proto, raw, 0, start, 0);
+  if (!ok || !frqHeard(proto, key)) return false;
+  Press *p = pressFind(proto, raw); if (p) p->last[0] = millis();
+  return true;
 }
 static void onNexus(uint64_t raw) {
   Reading m;
@@ -1294,7 +1536,7 @@ static void handleNexus() {
     if (c == evt && now - evtAt < 800) evtAt = now;      // samma sändning
     else { evt = c; evtAt = now; onNexus(c); }
     Reading m;
-    if (nexusDecode(c, m) && frqHeard(PROTO_NEXUS, senKey(m.code, m.ch))) evtAt = millis();
+    if (nexusDecode(c, m) && (isRpt() ? lnkMeasure(PROTO_NEXUS, senKey(m.code, m.ch)) : frqHeard(PROTO_NEXUS, senKey(m.code, m.ch)))) evtAt = millis();
   }
   last = c; lastAt = now;
 }
@@ -1305,19 +1547,18 @@ static void handleRx() {
   if (bReady) {
     uint32_t c = bRaw; bReady = false;
     if (c && c == bLast && now - bLastAt < 400) {        // kräver två likadana paket i rad
-      if (c == bEvt && now - bEvtAt < 800) bEvtAt = now; // samma knapptryckning
-      else { bEvt = c; bEvtAt = now; onBilt(c); }
-      uint16_t sys; uint8_t un;
-      if (biltDecode(c, sys, un) >= 0 && frqHeard(PROTO_BILT, sys)) bEvtAt = millis();
+      bool nw = !(c == bEvt && now - bEvtAt < 800);      // annars samma knapptryckning
+      bEvt = c; bEvtAt = now;
+      if (rfLocal(PROTO_BILT, c, nw)) bEvtAt = millis();
     }
     bLast = c; bLastAt = now;
   }
   if (!rxReady) return;
   uint32_t raw = rxRaw; rxReady = false;
   if (raw == lastRaw && now - lastRawAt < 400) {         // kräver två likadana paket i rad
-    if (raw == lastEvt && now - lastEvtAt < 800) lastEvtAt = now;   // samma knapptryckning
-    else { lastEvt = raw; lastEvtAt = now; onRf(raw); }
-    if (frqHeard(PROTO_NEXA, raw >> 6)) lastEvtAt = millis();
+    bool nw = !(raw == lastEvt && now - lastEvtAt < 800);           // annars samma knapptryckning
+    lastEvt = raw; lastEvtAt = now;
+    if (rfLocal(PROTO_NEXA, raw, nw)) lastEvtAt = millis();
   }
   lastRaw = raw; lastRawAt = now;
 }
@@ -1402,6 +1643,270 @@ static void pwHash(const uint8_t *salt, const String &pw, uint8_t *out) {
 static bool eqConst(const uint8_t *a, const uint8_t *b, size_t n) { uint8_t d = 0; for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i]; return d == 0; }
 static void setPassword(User &u, const String &pw) { esp_fill_random(u.salt, 16); pwHash(u.salt, pw, u.hash); }
 static bool checkPassword(const User &u, const String &pw) { uint8_t h[32]; pwHash(u.salt, pw, h); return eqConst(h, u.hash, 32); }
+
+// =====================================================================
+//  Länken mellan huvudenheten och repeatern (se LNK_PORT)
+// =====================================================================
+// Paket: 'R' '4', version, typ, fyra byte löpnummer, innehåll, sexton byte signatur.
+// HELLO och WELCOME signeras med nyckeln från koden, allt annat med anslutningens egen nyckel. Händelser och
+// kommandon har ett id och skickas om tills de kvitteras; samma id utförs bara en gång.
+enum { LK_HELLO = 1, LK_WELCOME, LK_PING, LK_PONG, LK_EV, LK_ACK, LK_TX, LK_TXACK };
+#define LNK_HEAD 8
+#define LNK_BODY 48
+
+static void hmac(const uint8_t *key, const uint8_t *d, size_t n, uint8_t *out) {          // HMAC-SHA256, 32 byte nyckel
+  uint8_t p[64]; Sha256 c;
+  for (int i = 0; i < 64; i++) p[i] = (i < 32 ? key[i] : 0) ^ 0x36;
+  shaInit(c); shaUpdate(c, p, 64); shaUpdate(c, d, n); shaFinal(c, out);
+  for (int i = 0; i < 64; i++) p[i] ^= 0x36 ^ 0x5C;
+  shaInit(c); shaUpdate(c, p, 64); shaUpdate(c, out, 32); shaFinal(c, out);
+}
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = v >> (8 * i); }
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+// Koden: tolv tecken ur ett alfabet på 32, utan I, O, 0 och 1. 60 slumpade bitar och samma 2000 varv som lösenorden.
+static const char CODE_ABC[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+static bool codeKey(const String &in, uint8_t *key) {
+  String c;
+  for (size_t i = 0; i < in.length(); i++) {
+    char x = toupper((unsigned char)in[i]);
+    if (x == ' ' || x == '-') continue;
+    if (!x || !strchr(CODE_ABC, x)) return false;
+    c += x;
+  }
+  if (c.length() != CODE_LEN) return false;
+  static const uint8_t salt[16] = {'4', '3', '3', '-', 'r', 'e', 'p', 'e', 'a', 't', 'e', 'r', '-', 'v', '1', 0};
+  pwHash(salt, c, key);
+  return true;
+}
+static void sessKey(uint8_t *out) {
+  uint8_t d[16]; memcpy(d, lnkRn, 8); memcpy(d + 8, lnkMn, 8);
+  hmac(rpt.key, d, 16, out);
+}
+static void lnkSend(uint8_t type, const uint8_t *body, uint8_t len, IPAddress ip) {
+  uint8_t b[LNK_HEAD + LNK_BODY + LNK_MAC], m[32];
+  if (len > LNK_BODY || WiFi.status() != WL_CONNECTED) return;
+  b[0] = 'R'; b[1] = '4'; b[2] = LNK_VER; b[3] = type; put32(b + 4, ++lnkTxN);
+  if (len) memcpy(b + LNK_HEAD, body, len);
+  hmac(type <= LK_WELCOME ? rpt.key : lnkS, b, LNK_HEAD + len, m);
+  memcpy(b + LNK_HEAD + len, m, LNK_MAC);
+  if (udp.beginPacket(ip, LNK_PORT)) { udp.write(b, LNK_HEAD + len + LNK_MAC); udp.endPacket(); }
+}
+static void lnkReset() {                                 // glöm anslutningen, till exempel när koden byts
+  lnkSess = lnkPend = false; rTx.on = 0; lnkFw[0] = 0;
+}
+
+// ----- Repeaterns sida: händelser -----
+static void lnkQueue(uint8_t type, const uint8_t *d, uint8_t len, uint32_t at) {
+  if (!rpt.on || (type != EV_SMK && !linkUp())) return;  // utan kontakt sparas bara brandvarnare
+  int k = -1;
+  for (int i = 0; i < LNK_EVQ && k < 0; i++) if (!lnkEv[i].ok) k = i;
+  if (k < 0)                                             // fullt: den äldsta som inte är en brandvarnare får ge plats
+    for (int i = 0; i < LNK_EVQ; i++) if (lnkEv[i].type != EV_SMK && (k < 0 || millis() - lnkEv[i].at > millis() - lnkEv[k].at)) k = i;
+  if (k < 0) return;
+  LnkEv &e = lnkEv[k];
+  e.ok = 1; e.type = type; e.len = len; e.tries = 0; e.id = ++lnkId; e.at = at; e.next = millis();
+  memcpy(e.d, d, len);
+}
+static void lnkSmoke(uint32_t code, uint8_t cmd, int8_t off) {
+  dbgSmkFrames++; rxSeqSen++; rxLedUntil = millis() + 120;
+  uint8_t d[6]; put32(d, code); d[4] = cmd; d[5] = (uint8_t)off;
+  for (LnkEv &e : lnkEv) if (e.ok && e.type == EV_SMK && !memcmp(e.d, d, 5)) return;       // väntar redan på svar
+  lnkQueue(EV_SMK, d, 6, millis());
+}
+static void lnkPress(uint8_t proto, uint32_t raw, bool start) {
+  Press *p = pressFind(proto, raw); uint32_t now = millis();
+  if (start) { if (proto == PROTO_BILT) { bLog[bSeq % BLOG] = raw; bSeq++; } else rxSeq++; rxLedUntil = now + 120; }
+  if (!p) { p = &press[0]; for (Press &x : press) if (!x.ok || (p->ok && now - x.last[0] > now - p->last[0])) p = &x; *p = {1, proto, 1, 0, 0, raw, {now, now}, now}; }
+  p->last[0] = now;
+  if (p->open && !start) return;
+  p->open = 1;
+  uint8_t d[6] = {proto, start}; put32(d + 2, raw);
+  lnkQueue(EV_START, d, 6, now);
+}
+// Mäter sändaren om huvudenheten har bett om det i sitt svar på det första paketet.
+static bool lnkMeasure(uint8_t proto, uint32_t key) {
+  if (!wantAt || wantProto != proto || wantKey != key) return false;
+  if (millis() - wantAt > 5000) { wantAt = 0; return false; }
+  if (!radioOk || txBusy || capState == 1 || capState == 2) return false;
+  int khz;
+  if (frqMeasure(proto, khz)) {
+    uint8_t d[6] = {proto, frqByte(khz)}; put32(d + 2, key);
+    lnkQueue(EV_FRQ, d, 6, millis()); wantAt = 0;
+  }
+  for (Press &p : press) if (p.ok && p.open && p.proto == proto) p.last[0] = millis();
+  return true;
+}
+static uint32_t evKeep(uint8_t type) {                   // ms innan en händelse är för gammal för att vara till nytta
+  return type == EV_SMK ? LNK_SMK_KEEP : type == EV_START ? 1500 : type == EV_SEN ? 30000 : 5000;
+}
+static bool evSend(LnkEv &e, uint32_t now) {
+  if (!e.ok || (int32_t)(now - e.next) < 0) return false;
+  if (e.type == EV_END) for (LnkEv &x : lnkEv) if (x.ok && x.type == EV_START && !memcmp(x.d + 2, e.d + 2, 4)) return false;   // början först
+  uint8_t b[LNK_BODY]; put32(b, e.id); b[4] = e.type; put32(b + 5, now - e.at); memcpy(b + 9, e.d, e.len);
+  lnkSend(LK_EV, b, 9 + e.len, lnkIp);
+  e.next = now + min(1000, 40 << min((int)e.tries, 5)); if (e.tries < 255) e.tries++;
+  return true;
+}
+static void rptPoll(uint32_t now) {
+  static uint32_t helloAt = 0, pingAt = 0;
+  for (Press &p : press) if (p.ok && p.open && now - p.last[0] > RF_QUIET && now - rfTxEnd > RF_QUIET) {
+    p.open = 0;
+    uint8_t d[6] = {p.proto, 0}; put32(d + 2, p.raw);
+    lnkQueue(EV_END, d, 6, p.last[0]);
+  }
+  for (LnkEv &e : lnkEv) if (e.ok && now - e.at > evKeep(e.type)) e.ok = 0;
+  if (!linkUp()) {
+    if (now - helloAt < LNK_PING) return;
+    helloAt = now;
+    if (lnkSess) { lnkSess = false; lnkPend = false; }
+    if (!lnkPend) { esp_fill_random(lnkRn, 8); lnkPend = true; }
+    lnkSend(LK_HELLO, lnkRn, 8, WiFi.broadcastIP());
+    if ((uint32_t)lnkIp) lnkSend(LK_HELLO, lnkRn, 8, lnkIp);           // nät som stoppar utrop: prova den senaste adressen
+    return;
+  }
+  for (LnkEv &e : lnkEv) if (e.type == EV_SMK) evSend(e, now);
+  for (LnkEv &e : lnkEv) if (e.type != EV_SMK) evSend(e, now);
+  if (now - pingAt >= LNK_PING) {
+    pingAt = now;
+    uint8_t b[10] = {(uint8_t)(int8_t)constrain((int)WiFi.RSSI(), -128, 0), radioOk}; strncpy((char *)b + 2, FW_VERSION, 8);
+    lnkSend(LK_PING, b, 10, lnkIp);
+  }
+}
+
+// ----- Huvudenhetens sida -----
+static void sendPong() {
+  uint8_t b[14] = {(uint8_t)ookOff, (uint8_t)(ookOff >> 8), (uint8_t)ookBw, (uint8_t)(ookBw >> 8), (uint8_t)smkOff, (uint8_t)(smkOff >> 8)};
+  strncpy((char *)b + 6, FW_VERSION, 8);
+  lnkSend(LK_PONG, b, 14, lnkIp);
+}
+// En händelse från repeatern. Ger 1 om den ska mäta sändarens frekvens.
+static uint8_t lnkEvent(uint8_t type, const uint8_t *d, uint8_t len, uint32_t age) {
+  uint32_t key; uint8_t un; bool grp;
+  if (type == EV_SMK && len == 6) { onSmoke(get32(d), d[4], (int8_t)d[5], age); return 0; }
+  if (type == EV_SEN && len == 7) {
+    Reading m; memset(&m, 0, sizeof(m));
+    m.ok = 1; m.code = d[0]; m.ch = d[1]; m.batt = d[2]; m.hum = d[3]; m.temp = (int16_t)(d[5] | d[6] << 8);
+    onReading(m, (int8_t)d[4], age);
+    return m.ch != SEN_FINE && frqWant(PROTO_NEXUS, senKey(m.code, m.ch));
+  }
+  if (len != 6) return 0;
+  uint32_t raw = get32(d + 2);
+  if (type == EV_FRQ) { if (d[1]) { frqEntry(d[0], raw)->frq = d[1]; frqKnown(d[0], raw, d[1]); } return 0; }
+  if (d[0] > PROTO_BILT) return 0;
+  if (type == EV_END) { Press *p = pressFind(d[0], raw); if (p && p->open) { p->open = 0; p->last[1] = millis() - age; } return 0; }
+  if (type != EV_START || echoHit(d[0], raw, age)) return 0;           // vår egen sändning
+  rfHeard(d[0], raw, 1, d[1], age);
+  Press *p = pressFind(d[0], raw);
+  if (p && (p->seen & 1) && millis() - p->last[0] < 500) return 0;     // hörs här också, och mäts här
+  return rfKey(d[0], raw, key, un, grp) && frqWant(d[0], key);
+}
+static void mainPoll(uint32_t now) {
+  static int o = 0, w = 0, k = 0;
+  if (linkUp() && (o != ookOff || w != ookBw || k != smkOff)) { o = ookOff; w = ookBw; k = smkOff; sendPong(); }   // nytt läge gäller direkt
+  if (!rTx.on) return;
+  bool al = alTail != alHead;                            // ett larm väntar inte ut en parning eller en tyst repeater
+  if (!linkUp() || now - rTx.t0 > (rTx.ack ? 2500 : al ? 800 : 1500)) {
+    if (linkUp() && !rTx.ack) lnkRxAt = now - LNK_LOST;  // svarar inte: räkna den som borta tills den hörs igen
+    rTx.on = 0; echoAdd(rTx.c, false); rfTxEnd = now; return;
+  }
+  if (rTx.ack == 2) {                                    // sänt. Vid parning följer fler omgångar
+    if (rTx.left <= 1 || al) { rTx.on = 0; return; }
+    if ((int32_t)(now - rTx.next) < 0) return;
+    rTx.left--; rTx.ack = 0; rTx.id = ++lnkId; rTx.t0 = rTx.next = now; echoAdd(rTx.c, true);
+  }
+  if ((int32_t)(now - rTx.next) < 0) return;
+  rTx.next = now + (rTx.ack ? 700 : 60);
+  uint8_t b[14]; put32(b, rTx.id); b[4] = rTx.c.kind; b[5] = rTx.c.unit; b[6] = rTx.c.level; put32(b + 7, rTx.c.code);
+  b[11] = (uint8_t)rTx.tf; b[12] = (uint8_t)(rTx.tf >> 8); b[13] = rTx.c.rel;
+  lnkSend(LK_TX, b, 14, lnkIp);
+}
+
+static void lnkRecv(const uint8_t *b, int n, IPAddress ip) {
+  if (n < LNK_HEAD + LNK_MAC || b[0] != 'R' || b[1] != '4' || b[2] != LNK_VER) return;
+  uint8_t type = b[3], len = n - LNK_HEAD - LNK_MAC, m[32]; const uint8_t *d = b + LNK_HEAD; uint32_t now = millis();
+  auto signedBy = [&](const uint8_t *key) { hmac(key, b, n - LNK_MAC, m); return eqConst(m, b + n - LNK_MAC, LNK_MAC); };
+  // vilken enhet som får skicka vad, så att ett eget paket inte kan studsas tillbaka
+  bool fromRpt = type == LK_HELLO || type == LK_PING || type == LK_EV || type == LK_TXACK;
+  if (fromRpt == isRpt()) return;
+  if (type <= LK_WELCOME) {
+    if (!signedBy(rpt.key)) return;
+    if (type == LK_HELLO && len == 8) {                  // den gamla anslutningen gäller tills den nya har använts
+      if (!lnkPend || memcmp(lnkRn, d, 8)) { memcpy(lnkRn, d, 8); esp_fill_random(lnkMn, 8); sessKey(lnkP); lnkPend = true; }
+      uint8_t w[16]; memcpy(w, lnkRn, 8); memcpy(w + 8, lnkMn, 8);
+      lnkSend(LK_WELCOME, w, 16, ip);
+    } else if (type == LK_WELCOME && len == 16 && lnkPend && !memcmp(lnkRn, d, 8)) {
+      memcpy(lnkMn, d + 8, 8); sessKey(lnkS);
+      lnkPend = false; lnkSess = true; lnkRxN = 0; lnkRxAt = now; lnkIp = ip;
+      lnkSend(LK_PING, nullptr, 0, ip);                  // först nu vet huvudenheten att nyckeln används
+    }
+    return;
+  }
+  uint32_t no = get32(b + 4);
+  if (lnkSess && signedBy(lnkS)) { if (no <= lnkRxN) return; }
+  else if (!isRpt() && lnkPend && signedBy(lnkP)) { memcpy(lnkS, lnkP, 32); lnkPend = false; lnkSess = true; rTx.on = 0; }
+  else return;
+  lnkRxN = no; lnkRxAt = now; lnkIp = ip;
+  if (type == LK_PING) {
+    if (len == 10) { lnkRssi = (int8_t)d[0]; lnkRadio = d[1]; memcpy(lnkFw, d + 2, 8); lnkFw[8] = 0; }
+    sendPong();
+  } else if (type == LK_PONG && len == 14) {
+    memcpy(lnkFw, d + 6, 8); lnkFw[8] = 0;
+    int bw = d[2] | d[3] << 8;
+    if (radioOk) setTune(constrain((int)(int16_t)(d[0] | d[1] << 8), -120, 120), bw == 203 || bw == 232 || bw == 270 ? bw : 325);
+    smkOff = constrain((int)(int16_t)(d[4] | d[5] << 8), -50, 50);
+  } else if (type == LK_EV && len >= 9 && len <= 17) {
+    static uint32_t ids[16]; static uint8_t res[16], at = 0;
+    uint32_t id = get32(d); int k = -1;
+    for (int i = 0; i < 16; i++) if (ids[i] == id) k = i;
+    if (k < 0) { k = at; at = (at + 1) % 16; ids[k] = id; lnkHeard++; res[k] = lnkEvent(d[4], d + 9, len - 9, min(get32(d + 5), (uint32_t)LNK_SMK_KEEP)); }
+    uint8_t a[5]; put32(a, id); a[4] = res[k];
+    lnkSend(LK_ACK, a, 5, ip);
+  } else if (type == LK_ACK && len == 5) {
+    for (LnkEv &e : lnkEv) {
+      if (!e.ok || e.id != get32(d)) continue;
+      e.ok = 0;
+      if (!d[4]) continue;
+      uint8_t un; bool grp;
+      wantProto = e.type == EV_SEN ? PROTO_NEXUS : e.d[0];
+      if (e.type == EV_SEN) wantKey = senKey(e.d[0], e.d[1]); else if (!rfKey(e.d[0], get32(e.d + 2), wantKey, un, grp)) continue;
+      wantAt = now | 1;
+    }
+  } else if (type == LK_TX && len == 14) {
+    static uint32_t done = 0, doneAt = 0;
+    uint8_t a[7]; memcpy(a, d, 4); a[5] = a[6] = 0;
+    if (get32(d) != done) {
+      a[4] = 1; lnkSend(LK_TXACK, a, 7, ip);             // uppfattat, så att huvudenheten inte skickar om
+      done = get32(d);
+      TxCmd c = {get32(d + 7), (uint8_t)(d[5] & 15), (uint8_t)min((int)d[4], 4), (uint8_t)(d[6] & 15), 1, 0xFF, 1, d[13]};
+      radioTx(c, constrain((int)(int16_t)(d[11] | d[12] << 8), -254, 254));
+      doneAt = millis();
+    }
+    uint32_t ago = min(millis() - doneAt, (uint32_t)5000);       // svaret kan ha kommit bort och skickas då igen
+    a[4] = 2; a[5] = ago; a[6] = ago >> 8; lnkSend(LK_TXACK, a, 7, ip);
+  } else if (type == LK_TXACK && len == 7 && rTx.on && get32(d) == rTx.id && d[4] > rTx.ack) {
+    rTx.ack = d[4] > 1 ? 2 : 1; rTx.next = now + (rTx.ack == 2 ? 250 : 700);
+    if (rTx.ack == 2) { rfTxEnd = now - (d[5] | d[6] << 8); echoAdd(rTx.c, false, now - rfTxEnd); }
+  }
+}
+// Anropas i loop() och i allt som håller loop() upptagen en längre stund, via handleSmoke().
+static void linkPoll() {
+  if (!lnkOpen || !rpt.on) return;
+  int n;
+  for (int k = 0; k < 12 && (n = udp.parsePacket()) > 0; k++) {
+    uint8_t b[LNK_HEAD + LNK_BODY + LNK_MAC];
+    IPAddress ip = udp.remoteIP();
+    if (n <= (int)sizeof(b) && udp.read(b, sizeof(b)) == n) lnkRecv(b, n, ip);
+    udp.clear();                                         // resten av ett för långt paket
+  }
+  if (isRpt()) rptPoll(millis()); else mainPoll(millis());
+}
+static void linkInit() {                                 // när WiFi är anslutet och en kod finns
+  if (!rpt.on || apMode) return;
+  if (!lnkId) lnkId = esp_random();
+  WiFi.setSleep(false);                                  // annars kan ett paket dröja 0,1-0,3 s i routern
+  if (!lnkOpen) lnkOpen = udp.begin(LNK_PORT);
+}
 
 static int authUser() {
   if (!server.hasHeader("Cookie")) return -1;
@@ -1503,6 +2008,15 @@ static void hState() {
   o += ",\"sun\":{\"rise\":\""; if (tok && sunRise >= 0) hm(o, sunRise);
   o += "\",\"set\":\""; if (tok && sunSet >= 0) hm(o, sunSet);
   o += "\"},\"radio\":"; o += radioOk ? "true" : "false";
+  o += ",\"role\":"; o += rpt.role;
+  if (adm) {                                             // länken till den andra enheten
+    o += ",\"rpt\":{\"on\":"; o += rpt.on; o += ",\"up\":"; o += linkUp() ? 1 : 0; o += ",\"relay\":"; o += rpt.norelay ? 0 : 1;
+    o += ",\"age\":"; o += lnkRxAt ? (int)((millis() - lnkRxAt) / 1000) : -1;
+    o += ",\"ip\":\""; if ((uint32_t)lnkIp) o += lnkIp.toString();
+    o += "\",\"fw\":"; jStr(o, lnkFw); o += ",\"rssi\":"; o += (int)lnkRssi; o += ",\"radio\":"; o += lnkRadio;
+    int w = 0; for (LnkEv &e : lnkEv) if (e.ok && e.type == EV_SMK) w++;
+    o += ",\"heard\":"; o += lnkHeard; o += ",\"smk\":"; o += w; o += '}';
+  }
   o += ",\"lat\":"; o += String(cfg.lat, 4); o += ",\"lon\":"; o += String(cfg.lon, 4);
   o += ",\"mail\":"; o += mailCfg.on; o += ",\"mailTo\":"; jStr(o, mailCfg.to);
   o += ",\"tz\":"; jStr(o, cfg.tz);
@@ -2081,6 +2595,50 @@ static void hPassword() {
   setPassword(users[u], server.arg("new")); saveUsr();
   sendOk();
 }
+// ----- Repeater -----
+// Ny kod i huvudenheten. Den visas bara i svaret, här sparas nyckeln. En redan ansluten repeater kopplas ifrån.
+static void hRptNew() {
+  if (need(true) < 0) return;
+  char c[CODE_LEN + 1]; uint8_t rnd[CODE_LEN];
+  esp_fill_random(rnd, sizeof(rnd));
+  for (int i = 0; i < CODE_LEN; i++) c[i] = CODE_ABC[rnd[i] & 31];
+  c[CODE_LEN] = 0;
+  codeKey(c, rpt.key); rpt.on = 1; saveRpt();
+  lnkReset(); lnkRxAt = 0; lnkIp = IPAddress(); linkInit();
+  String o = "{\"ok\":true,\"code\":\""; o += c; o += "\"}";
+  sendJson(200, o);
+}
+static void hRptDel() {
+  if (need(true) < 0) return;
+  rpt.on = 0; memset(rpt.key, 0, sizeof(rpt.key)); saveRpt();
+  lnkReset(); lnkRxAt = 0; lnkIp = IPAddress(); memset(press, 0, sizeof(press));
+  sendOk();
+}
+static void hRptSet() {
+  if (need(true) < 0) return;
+  rpt.norelay = argInt("relay", 1) ? 0 : 1; saveRpt(); sendOk();
+}
+static bool nameTaken() {                                // svarar någon på 433-gateway.local?
+  for (int i = 0; i < 2; i++) { handleSmoke(); if ((uint32_t)MDNS.queryHost(MDNS_NAME, 1500)) return true; }
+  return false;
+}
+// Gör enheten till repeater (role 1, med koden från huvudenheten) eller till huvudenhet igen.
+static void hRptRole() {
+  if (need(true) < 0) return;
+  RptCfg n; memset(&n, 0, sizeof(n));
+  if (argInt("role", 0) == 1) {
+    n.role = 1; n.on = 1;
+    if (!codeKey(server.arg("code"), n.key)) { sendErr("Koden ska ha tolv tecken. Skriv den som den visas i huvudenheten."); return; }
+  }
+  // Tillbaka till vanlig gateway: namnet 433-gateway.local får inte redan användas av en annan enhet.
+  if (isRpt() && !n.role && WiFi.status() == WL_CONNECTED && (linkUp() || nameTaken())) {
+    sendErr("Det finns redan en enhet med namnet 433-gateway.local på nätverket. Stäng av eller koppla ur den först. Repeatern är kvar i repeaterläge.");
+    return;
+  }
+  if (devDirty) saveDev();
+  rpt = n; saveRpt(); lnkReset(); sendOk();
+  ESP.restart();
+}
 static bool validUserName(const String &n) {
   if (n.length() < 1 || n.length() > 20) return false;
   for (size_t i = 0; i < n.length(); i++) {
@@ -2173,7 +2731,7 @@ static void hOtaUpload() {
 // ----- Endast i AP-läge -----
 static void hScan() {
   if (!apMode && need(true) < 0) return;
-  String o = "{\"configured\":"; o += users[0].used ? "true" : "false"; o += ",\"nets\":[";
+  String o = "{\"configured\":"; o += users[0].used ? "true" : "false"; o += ",\"role\":"; o += rpt.role; o += ",\"nets\":[";
   WiFi.scanNetworks(true);                               // i bakgrunden, så att ett larm hanteras under tiden
   uint32_t t0 = millis(); int n;
   while ((n = WiFi.scanComplete()) == WIFI_SCAN_RUNNING && millis() - t0 < 15000) { handleSmoke(); delay(10); }
@@ -2197,6 +2755,8 @@ static void hSetup() {
   if (!apMode) { sendErrCode("Gatewayen är redan ansluten.", 403); return; }
   String ss = server.arg("ssid"), pw = server.arg("adminpw"); ss.trim();
   if (ss.length() < 1 || ss.length() > 32 || server.arg("pass").length() > 64) { sendErr("Ogiltigt nätverksnamn eller lösenord."); return; }
+  bool rp = !users[0].used && argInt("role", 0) == 1; uint8_t key[32];
+  if (rp && !codeKey(server.arg("code"), key)) { sendErr("Koden ska ha tolv tecken. Skriv den som den visas i huvudenheten."); return; }
   if (users[0].used) {
     if (!checkPassword(users[0], pw)) { delay(1000); sendErr("Fel lösenord till 433 Gateway."); return; }
   } else {
@@ -2204,6 +2764,7 @@ static void hSetup() {
     memset(&users[0], 0, sizeof(User));
     users[0].used = 1; users[0].admin = 1; strlcpy(users[0].name, "admin", sizeof(users[0].name));
     setPassword(users[0], pw); saveUsr();
+    if (rp) { memset(&rpt, 0, sizeof(rpt)); rpt.role = rpt.on = 1; memcpy(rpt.key, key, 32); saveRpt(); }
   }
   strlcpy(cfg.ssid, ss.c_str(), sizeof(cfg.ssid)); strlcpy(cfg.pass, server.arg("pass").c_str(), sizeof(cfg.pass));
   saveCfg(); sendOk();
@@ -2219,8 +2780,6 @@ static void webInit() {
   server.collectHeaders(HDRS, 1);
   server.on("/", HTTP_GET, hRoot);
   server.on("/api/state", HTTP_GET, hState);
-  server.on("/api/rx", HTTP_GET, hRx);
-  server.on("/api/frq", HTTP_POST, hFrq);
   server.on("/api/radio", HTTP_GET, hRadio);
   server.on("/api/cap", HTTP_GET, hCap);
   server.on("/api/cap", HTTP_POST, hCapStart);
@@ -2228,38 +2787,46 @@ static void webInit() {
   server.on("/api/setup", HTTP_POST, hSetup);
   server.on("/api/login", HTTP_POST, hLogin);
   server.on("/api/logout", HTTP_POST, hLogout);
-  server.on("/api/dev/set", HTTP_POST, hDevSet);
-  server.on("/api/alloff", HTTP_POST, hAllOff);
-  server.on("/api/dev/save", HTTP_POST, hDevSave);
-  server.on("/api/dev/del", HTTP_POST, hDevDel);
-  server.on("/api/dev/pair", HTTP_POST, hDevPair);
-  server.on("/api/sch/save", HTTP_POST, hSchSave);
-  server.on("/api/sch/del", HTTP_POST, hSchDel);
-  server.on("/api/inp/save", HTTP_POST, hInpSave);
-  server.on("/api/inp/del", HTTP_POST, hInpDel);
-  server.on("/api/sen/heard", HTTP_GET, hSenHeard);
-  server.on("/api/sen/save", HTTP_POST, hSenSave);
-  server.on("/api/sen/del", HTTP_POST, hSenDel);
-  server.on("/api/srule/save", HTTP_POST, hSRuleSave);
-  server.on("/api/srule/del", HTTP_POST, hSRuleDel);
-  server.on("/api/smk/heard", HTTP_GET, hSmkHeard);
-  server.on("/api/smk/save", HTTP_POST, hSmkSave);
-  server.on("/api/smk/del", HTTP_POST, hSmkDel);
-  server.on("/api/smk/ack", HTTP_POST, hSmkAck);
-  server.on("/api/rule/save", HTTP_POST, hRuleSave);
-  server.on("/api/rule/del", HTTP_POST, hRuleDel);
-  server.on("/api/mail", HTTP_GET, hMailGet);
-  server.on("/api/mail/save", HTTP_POST, hMailSave);
-  server.on("/api/mail/del", HTTP_POST, hMailDel);
-  server.on("/api/mail/test", HTTP_POST, hMailTest);
-  server.on("/api/settings", HTTP_POST, hSettings);
   server.on("/api/password", HTTP_POST, hPassword);
-  server.on("/api/user/save", HTTP_POST, hUserSave);
-  server.on("/api/user/del", HTTP_POST, hUserDel);
   server.on("/api/wifi", HTTP_POST, hWifi);
   server.on("/api/reboot", HTTP_POST, hReboot);
   server.on("/api/factory", HTTP_POST, hFactory);
   server.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
+  server.on("/api/rpt/role", HTTP_POST, hRptRole);
+  if (!isRpt()) {                                        // en repeater har inga egna enheter, regler eller användare
+    server.on("/api/rx", HTTP_GET, hRx);
+    server.on("/api/frq", HTTP_POST, hFrq);
+    server.on("/api/dev/set", HTTP_POST, hDevSet);
+    server.on("/api/alloff", HTTP_POST, hAllOff);
+    server.on("/api/dev/save", HTTP_POST, hDevSave);
+    server.on("/api/dev/del", HTTP_POST, hDevDel);
+    server.on("/api/dev/pair", HTTP_POST, hDevPair);
+    server.on("/api/sch/save", HTTP_POST, hSchSave);
+    server.on("/api/sch/del", HTTP_POST, hSchDel);
+    server.on("/api/inp/save", HTTP_POST, hInpSave);
+    server.on("/api/inp/del", HTTP_POST, hInpDel);
+    server.on("/api/sen/heard", HTTP_GET, hSenHeard);
+    server.on("/api/sen/save", HTTP_POST, hSenSave);
+    server.on("/api/sen/del", HTTP_POST, hSenDel);
+    server.on("/api/srule/save", HTTP_POST, hSRuleSave);
+    server.on("/api/srule/del", HTTP_POST, hSRuleDel);
+    server.on("/api/smk/heard", HTTP_GET, hSmkHeard);
+    server.on("/api/smk/save", HTTP_POST, hSmkSave);
+    server.on("/api/smk/del", HTTP_POST, hSmkDel);
+    server.on("/api/smk/ack", HTTP_POST, hSmkAck);
+    server.on("/api/rule/save", HTTP_POST, hRuleSave);
+    server.on("/api/rule/del", HTTP_POST, hRuleDel);
+    server.on("/api/mail", HTTP_GET, hMailGet);
+    server.on("/api/mail/save", HTTP_POST, hMailSave);
+    server.on("/api/mail/del", HTTP_POST, hMailDel);
+    server.on("/api/mail/test", HTTP_POST, hMailTest);
+    server.on("/api/settings", HTTP_POST, hSettings);
+    server.on("/api/user/save", HTTP_POST, hUserSave);
+    server.on("/api/user/del", HTTP_POST, hUserDel);
+    server.on("/api/rpt/new", HTTP_POST, hRptNew);
+    server.on("/api/rpt/del", HTTP_POST, hRptDel);
+    server.on("/api/rpt/set", HTTP_POST, hRptSet);
+  }
   server.onNotFound(hNotFound);
   server.begin();
 }
@@ -2272,6 +2839,7 @@ static void handleLeds() {
   bool tx, rx;
   if (bootDownSince && now - bootDownSince > 2000) tx = rx = (now / 100) & 1;     // snabb blink: fabriksåterställning på väg
   else if (apMode) tx = rx = (now / 400) & 1;                                     // AP-läge: båda blinkar
+  else if (isRpt() && !linkUp()) { tx = false; rx = (now / 1000) & 1; }           // repeater utan kontakt med huvudenheten
   else { tx = (int32_t)(txLedUntil - now) > 0; rx = (int32_t)(rxLedUntil - now) > 0; }
   digitalWrite(PIN_LED_TX, tx); digitalWrite(PIN_LED_RX, rx);
 }
@@ -2288,14 +2856,14 @@ static void pollBoot() {
 }
 static void startAp() {
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID);
+  WiFi.softAP(isRpt() ? RPT_HOST : AP_SSID);
   dns.start(53, "*", WiFi.softAPIP());
   apMode = true; apSince = millis();
 }
 static void startWifi() {
   WiFi.persistent(false);
   if (cfg.ssid[0] && users[0].used) {
-    WiFi.setHostname(HOSTNAME);
+    WiFi.setHostname(isRpt() ? RPT_HOST : HOSTNAME);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfg.ssid, cfg.pass);
@@ -2307,8 +2875,9 @@ static void startWifi() {
     }
     digitalWrite(PIN_LED_RX, LOW);
     if (WiFi.status() == WL_CONNECTED) {
-      MDNS.begin(MDNS_NAME); MDNS.addService("http", "tcp", 80);
+      MDNS.begin(isRpt() ? RPT_MDNS : MDNS_NAME); MDNS.addService("http", "tcp", 80);
       configTzTime(cfg.tz, "pool.ntp.org", "time.cloudflare.com");
+      linkInit();
       return;
     }
     WiFi.disconnect(true);
@@ -2336,8 +2905,8 @@ void setup() {
   smokeInit();                                           // före WiFi, så att larm hörs medan gatewayen ansluter
   startWifi();
   webInit();
-  if (apMode) Serial.println("AP-lage: anslut till WiFi-natet " AP_SSID " och oppna http://192.168.4.1");
-  else Serial.printf("Ansluten: http://%s  eller  http://%s.local\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+  if (apMode) Serial.println("AP-lage: anslut till WiFi-natet och oppna http://192.168.4.1");
+  else Serial.printf("Ansluten: http://%s  eller  http://%s.local\n", WiFi.localIP().toString().c_str(), isRpt() ? RPT_MDNS : MDNS_NAME);
 }
 
 void loop() {
@@ -2351,6 +2920,7 @@ void loop() {
   handleTune();
   handleSenRules();
   handleCap();
+  handleRelay();
   processTx();
   handleSchedules();
   handleReverts();

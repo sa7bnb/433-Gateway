@@ -23,6 +23,7 @@ button{cursor:pointer}
 :focus-visible{outline:2.5px solid var(--ink);outline-offset:2px}
 [hidden]{display:none!important}
 .usr [data-v=sch],.usr [data-v=auto]{display:none}
+.rpt nav{display:none}
 header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:14px;padding:14px 18px;background:var(--bg)}
 .mark{font-weight:800;font-size:19px;letter-spacing:-.02em;display:flex;align-items:center;gap:9px;margin-right:auto}
 .mark i{height:26px;padding:0 7px;border-radius:8px;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-style:normal;font-size:14px;letter-spacing:0;font-variant-numeric:tabular-nums}
@@ -140,9 +141,12 @@ header .mark{position:fixed;left:24px;top:20px;z-index:7}
 header{justify-content:flex-end}
 main{padding:4px 28px 40px}
 #alarm{padding:0 28px 8px}
+.rpt header,.rpt main{margin-left:0}
+.rpt header .mark{position:static}
 #toast{bottom:24px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+a.btn{text-decoration:none}
 </style>
 </head>
 <body>
@@ -160,7 +164,7 @@ main{padding:4px 28px 40px}
 </section>
 <div id="app" hidden>
 <header>
-<div class="mark"><i>433</i>Gateway</div>
+<div class="mark"><i>433</i><span id="who">Gateway</span></div>
 <div class="leds" title="Blinkar när gatewayen sänder och tar emot"><span class="tx" id="ltx">TX</span><span class="rx" id="lrx">RX</span></div>
 <div class="clock" id="clk"></div>
 </header>
@@ -181,6 +185,7 @@ main{padding:4px 28px 40px}
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const PEN='<svg viewBox="0 0 24 24"><path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/></svg>';
+const RPT='http://433-repeater.local',GW='http://433-gateway.local';
 const DAYS=['mån','tis','ons','tors','fre','lör','sön'];
 const TZ=[['CET-1CEST,M3.5.0,M10.5.0/3','Sverige, Norge, Danmark'],['EET-2EEST,M3.5.0/3,M10.5.0/4','Finland'],['GMT0BST,M3.5.0/1,M10.5.0','Storbritannien'],['UTC0','UTC']];
 let S=null,view=location.hash.slice(1)||'home',seq={tx:-1,rx:-1},tT,miss=0;
@@ -219,19 +224,19 @@ const actTxt=(a,l)=>a==0?'släcks':a==1?'tänds':a==2?'dimras till '+pct(l)+' %'
 async function load(force){
 try{S=await api('/api/state')}catch(e){return}
 $('#app').hidden=false;$('#login').hidden=true;
-document.body.classList.toggle('usr',!S.admin);$('#nset').textContent=S.admin?'Inställningar':'Konto';
+document.body.classList.toggle('usr',!S.admin);document.body.classList.toggle('rpt',!!S.role);$('#who').textContent=S.role?'Repeater':'Gateway';$('#nset').textContent=S.admin?'Inställningar':'Konto';
 if(!S.admin&&(view=='sch'||view=='auto'))view='home';
 $('#clk').textContent=S.timeOk?S.time:'--:--';
 for(const k of['tx','rx']){const n=S[k+'Seq'];if(seq[k]>=0&&n!=seq[k]){const el=$('#l'+k);el.classList.add('f');setTimeout(()=>el.classList.remove('f'),700)}seq[k]=n}
 alarms();
 const a=document.activeElement;
-if(force||(view!='set'&&!dlg.open&&!(a&&a.type=='range')))render();
+if(force||(view!='set'&&!(S.role&&a&&/^(INPUT|SELECT)$/.test(a.tagName))&&!(S.role&&$$('#v input').some(i=>i.value&&i.id!='wss'))&&!dlg.open&&!(a&&a.type=='range')))render();
 }
 // Larm visas överst i alla vyer tills någon kvitterar.
 let alHtml='';
 function alarms(){
 const f=S.smk.filter(x=>x.al),box=$('#alarm');
-document.title=f.length?'LARM: '+f.map(x=>x.name).join(', '):'433 Gateway';
+document.title=f.length?'LARM: '+f.map(x=>x.name).join(', '):S.role?'433 Repeater':'433 Gateway';
 const h=f.map(x=>{const d=x.at?new Date(x.at*1000):null,day=d&&d.toDateString()==new Date().toDateString()?'i dag':d?d.toLocaleDateString('sv-SE'):'';
 return `<div class="fire"><div><b>Brandvarnare larmar: ${esc(x.name)}</b><small>${d?`Larmade ${day} kl. ${d.toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'})}.`:'Klockslaget är okänt.'} ${x.age<0?'':x.age<30?'Hörs nu.':'Hördes senast för '+ago(x.age)+' sedan.'}${['',' Mejl skickas.',' Mejl skickat.',' Mejlet gick inte iväg, nytt försök görs.',' Mejlet kunde inte skickas.'][x.ml]||''}</small><small>Larm och tryck på testknappen ser likadana ut här.</small></div><button class="btn" data-ack="${x.id}">Kvittera</button></div>`}).join('');
 if(h!=alHtml){alHtml=h;box.innerHTML=h}
@@ -290,6 +295,7 @@ if(S.dev.length>1)h+=`<div class="bar"><button class="btn q" data-a="alloff">Sl�
 if(S.sen.length)h+=`<h2>Sensorer</h2><div class="grid">${S.sen.map(x=>senRow(x)).join('')}</div>`;
 if(u.length)h+=`<h2>Kommande</h2><div class="up">${u.map(x=>`<div><time>${x.t}</time><span>${x.x}${x.d?' i morgon':''}</span></div>`).join('')}</div>`;
 if(S.sun.rise)h+=`<p class="hint" style="margin-top:16px">Solen går upp ${S.sun.rise} och ner ${S.sun.set}.</p>`;
+if(S.admin&&S.rpt.on&&!S.rpt.up&&S.up>60)h+=`<p class="hint" style="margin-top:16px;color:var(--tx)">Repeatern svarar inte${S.rpt.age<0?'':' sedan '+ago(S.rpt.age)}. Kontrollera att den har ström och WiFi.</p>`;
 if(!S.radio)h+=`<p class="hint" style="margin-top:16px;color:var(--tx)">Radiomodulen svarar inte. Kontrollera att CC1101-modulen sitter rätt.</p>`;
 return h;
 },
@@ -340,10 +346,7 @@ ${t?`<div class="list">${t}</div>`:'<p class="hint">Lägg till en fjärrkontroll
 <div class="bar"><button class="btn q" data-a="newinp">Lägg till sändare</button></div>`;
 },
 set(){
-const pw=`<div class="box"><label for="po">Nuvarande lösenord</label><input id="po" type="password" autocomplete="current-password">
-<label for="pn">Nytt lösenord</label><input id="pn" type="password" autocomplete="new-password" minlength="6">
-<div class="bar" style="margin-left:0"><button class="btn" data-a="savepw">Byt lösenord</button></div></div>`;
-const th=document.documentElement.dataset.theme||'',look=`<h2>Utseende</h2><div class="box"><label for="sth" style="margin-top:0">Färgläge i den här webbläsaren</label><select id="sth" data-a="theme">${opts([['','Följ enhetens inställning'],['light','Ljust'],['dark','Mörkt']],th)}</select></div>`;
+const pw=pwBox,look=lookBox();
 if(!S.admin)return `<h1>Konto</h1><p>Inloggad som ${esc(S.user)}. Du kan tända och släcka de enheter som administratören har gett dig.</p>${look}<h2>Byt lösenord</h2>${pw}<div class="bar"><button class="btn q" data-a="logout">Logga ut</button></div>`;
 return `<h1>Inställningar</h1>
 <div class="box"><dl class="kv"><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-gateway.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Byggd</dt><dd>${esc(S.build)}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd><dt>Utvecklad med</dt><dd>Nexa LYCT-705 och MYCR-250, Biltema 35-0136, Biltema temperatursensor 84-0815, Biltema brandvarnare 21-8005</dd></dl></div>
@@ -352,23 +355,61 @@ ${look}
 <p class="hint">Användare kan tända, släcka och dimra enheter, men inte ändra något. Du är inloggad som ${esc(S.user)}.</p>
 ${S.users.filter(u=>!u.admin).length?`<div class="list">${S.users.filter(u=>!u.admin).map(u=>`<div class="row" data-id="${u.id}"><div class="nm"><b>${esc(u.name)}</b><small>${u.all?'Får styra alla enheter':'Får styra '+S.dev.filter(d=>u.devs>>>d.id&1).length+' av '+S.dev.length+' enheter'}</small></div><button class="ic" data-a="useredit" aria-label="Ändra ${esc(u.name)}">${PEN}</button></div>`).join('')}</div>`:''}
 <div class="bar"><button class="btn q" data-a="newuser">Lägg till användare</button></div>
+<h2>Repeater</h2>
+<div class="box">${rptBox()}</div>
 <h2>Mejl vid brandlarm</h2>
 <div class="box"><p style="margin-top:0">${S.mail?`På. Skickas till ${esc(S.mailTo.split(',').join(', '))}.`:S.mailTo?'Avstängt.':'Inte inställt.'}</p>
 <p class="hint">När en brandvarnare larmar skickas ett mejl direkt, med ämnet ”Brandlarm - ” och brandvarnarens namn.</p>
 <div class="bar" style="margin-left:0"><button class="btn" data-a="mailset">${S.mailTo?'Ändra mejlkonto':'Ställ in mejl'}</button>${S.mailTo?'<button class="btn q" data-a="mailtest">Skicka testmejl</button>':''}</div>
 <p id="mst" aria-live="polite" style="margin:12px 0 0" hidden></p></div>
 <h2>Byt ditt lösenord</h2>${pw}
-<h2>WiFi</h2>
-<div class="box"><p class="hint">Byt nätverk eller WiFi-lösenord. Gatewayen startar om och ansluter. Om det misslyckas startar WiFi-nätet 433-Gateway så att du kan försöka igen.</p>
-<label for="wss">Nätverkets namn</label><input id="wss" type="text" maxlength="32" value="${esc(S.ssid)}" autocapitalize="off">
-<label for="wpw">WiFi-lösenord</label><input id="wpw" type="password" maxlength="64" autocomplete="off">
-<div class="bar" style="margin-left:0"><button class="btn" data-a="savewifi">Spara och anslut</button></div></div>
+${wifiBox()}
 <h2>Plats och tid</h2>
 <div class="box"><p class="hint">Platsen används för att räkna ut soluppgång och solnedgång.</p>
 <div class="two"><div><label for="slat">Latitud</label><input id="slat" type="number" step="0.01" value="${S.lat}"></div><div><label for="slon">Longitud</label><input id="slon" type="number" step="0.01" value="${S.lon}"></div></div>
 <label for="stz">Tidszon</label><select id="stz">${TZ.map(t=>`<option value="${t[0]}" ${t[0]==S.tz?'selected':''}>${t[1]}</option>`).join('')}</select>
 <div class="bar" style="margin-left:0"><button class="btn" data-a="saveset">Spara plats och tid</button></div></div>
-<h2>Uppdatera firmware</h2>
+${sysBox()}`;
+},
+rep(){
+if(!S.admin)return `<h1>Repeater</h1><p>Den här enheten är en repeater. Lamporna styrs från huvudenheten.</p><div class="bar"><a class="btn" href="${GW}">Öppna huvudenheten</a><button class="btn q" data-a="logout">Logga ut</button></div>`;
+const x=S.rpt;
+return `<h1>${x.up?'Ansluten till huvudenheten':'Ingen kontakt med huvudenheten'}</h1>
+<p>${x.up?'Det repeatern hör skickas till huvudenheten, och huvudenhetens kommandon sänds ut även härifrån.':'Kontrollera att huvudenheten är igång på samma nätverk och att koden stämmer. Repeatern försöker på nytt varannan sekund.'}</p>
+${x.smk?'<p style="color:var(--tx);font-weight:650">En brandvarnare har hörts, men huvudenheten har inte svarat än.</p>':''}
+<div class="bar" style="margin-bottom:16px"><a class="btn" href="${x.ip?'http://'+esc(x.ip):GW}">Öppna huvudenheten</a></div>
+<div class="box"><dl class="kv"><dt>Huvudenhet</dt><dd>${x.ip?esc(x.ip)+(x.fw?', v'+esc(x.fw):''):'Inte hittad än'}</dd><dt>Nätverk</dt><dd>${esc(S.ssid)} (${S.rssi} dBm)</dd><dt>Adress</dt><dd>${S.ip}, 433-repeater.local</dd><dt>Radio</dt><dd>${S.radio?'CC1101 ansluten':'Svarar inte'}<button type="button" class="lnk" data-a="radiotest" style="margin-left:12px;padding:0">Testa mottagning</button></dd><dt>Version</dt><dd>v${S.fw}${S.prevFw?' (tidigare v'+esc(S.prevFw)+')':''}</dd><dt>Drifttid</dt><dd>${ago(S.up)}</dd></dl>${x.fw&&x.fw!=S.fw?'<p class="hint" style="margin:12px 0 0;color:var(--tx)">Enheterna har olika versioner. Uppdatera båda till samma.</p>':''}</div>
+<h2>Repeater</h2>
+<div class="box"><p class="hint">Stänger du av repeatern startar enheten om som vanlig gateway på 433-gateway.local. Enheter och regler som fanns i den innan kommer tillbaka. Det går bara om ingen annan enhet på nätverket har det namnet.</p>
+<div class="bar" style="margin-left:0"><button class="btn" data-a="rptoff">Stäng av repeatern</button><button class="btn q" data-a="rptcode">Byt kod</button></div>
+<p id="rer" role="alert" style="margin:12px 0 0;color:var(--tx);font-weight:650" hidden></p></div>
+<h2>Byt ditt lösenord</h2>${pwBox}
+${lookBox()}
+${wifiBox()}
+${sysBox()}`;
+}};
+const pwBox=`<div class="box"><label for="po">Nuvarande lösenord</label><input id="po" type="password" autocomplete="current-password">
+<label for="pn">Nytt lösenord</label><input id="pn" type="password" autocomplete="new-password" minlength="6">
+<div class="bar" style="margin-left:0"><button class="btn" data-a="savepw">Byt lösenord</button></div></div>`;
+const lookBox=()=>`<h2>Utseende</h2><div class="box"><label for="sth" style="margin-top:0">Färgläge i den här webbläsaren</label><select id="sth" data-a="theme">${opts([['','Följ enhetens inställning'],['light','Ljust'],['dark','Mörkt']],document.documentElement.dataset.theme||'')}</select></div>`;
+// Rutan i huvudenheten. Repeatern själv har en egen sida, V.rep.
+function rptBox(){
+const x=S.rpt;
+if(!x.on)return `<p class="hint">En andra 433 Gateway kan bli repeater och ge täckning där den här inte når, till exempel på en annan våning. Den ansluter via WiFi. Allt styrs fortfarande härifrån.</p>
+<div class="bar" style="margin-left:0"><button class="btn" data-a="rptnew">Lägg till repeater</button><button class="btn q" data-a="rptcode">Gör den här enheten till repeater</button></div>`;
+const st=x.up?`<b>Ansluten.</b> ${x.ip}, WiFi ${x.rssi} dBm${x.fw?', v'+esc(x.fw):''}`:x.age<0?'<b>Väntar på repeatern.</b> Den har inte anslutit sedan start.':`<b>Ingen kontakt</b> sedan ${ago(x.age)}. Kontrollera att repeatern har ström och WiFi.`;
+return `<p style="margin-top:0">${st}</p>
+${x.up&&!x.radio?'<p class="hint" style="color:var(--tx)">Repeaterns radiomodul svarar inte.</p>':''}${x.up&&x.fw&&x.fw!=S.fw?'<p class="hint" style="color:var(--tx)">Enheterna har olika versioner. Uppdatera båda till samma.</p>':''}
+<label class="chk"><input type="checkbox" data-a="rptrelay" ${x.relay?'checked':''}> Sänd fjärrkontrollernas tryck vidare</label>
+<p class="hint" style="margin:8px 0 0">Ett tryck som ena enheten hör sänds från den andra när knappen släpps. Det gäller fjärrkontroller som är tillagda som enhet eller sändare, men inte dimrar, eftersom de kan börja ändra ljusstyrkan av ett extra tryck. Styr en fjärrkontroll en dimmer direkt, lägg till den som enhet av typen Dimmer.</p>
+<div class="bar" style="margin-left:0"><a class="btn q" href="${RPT}">Öppna repeatern</a><button class="btn q" data-a="rptnew">Ny kod</button><button class="btn warn" data-a="rptdel">Ta bort</button></div>`;
+}
+const wifiBox=()=>`<h2>WiFi</h2>
+<div class="box"><p class="hint">Byt nätverk eller WiFi-lösenord. Gatewayen startar om och ansluter. Om det misslyckas startar WiFi-nätet ${S.role?'433-Repeater':'433-Gateway'} så att du kan försöka igen.</p>
+<label for="wss">Nätverkets namn</label><input id="wss" type="text" maxlength="32" value="${esc(S.ssid)}" autocapitalize="off">
+<label for="wpw">WiFi-lösenord</label><input id="wpw" type="password" maxlength="64" autocomplete="off">
+<div class="bar" style="margin-left:0"><button class="btn" data-a="savewifi">Spara och anslut</button></div></div>`;
+const sysBox=()=>`<h2>Uppdatera firmware</h2>
 <div class="box"><p>Installerad version: <b>v${S.fw}</b></p>
 <p class="hint">Välj den .bin-fil som Arduino IDE skapar med Sketch, Export Compiled Binary. Enheter, scheman, regler och användare finns kvar efter uppdateringen.</p>
 <input type="file" id="fw" accept=".bin" data-a="fwfile"><p id="fwi" style="margin:12px 0 0" aria-live="polite" hidden></p><progress id="fwp" max="100" value="0" hidden style="margin-top:12px"></progress>
@@ -376,11 +417,10 @@ ${S.users.filter(u=>!u.admin).length?`<div class="list">${S.users.filter(u=>!u.a
 <h2>System</h2>
 <div class="bar"><button class="btn q" data-a="logout">Logga ut</button><button class="btn q" data-a="reboot">Starta om</button><button class="btn warn" data-a="factory">Fabriksåterställ</button></div>
 <p class="hint" style="margin-top:14px">Du kan också fabriksåterställa utan att logga in: håll BOOT-knappen på kortet intryckt i 20 sekunder.</p>`;
-}};
 function ago(s){if(s<60)return s+' s';if(s<3600)return(s/60|0)+' min';if(s<86400)return(s/3600|0)+' h';return(s/86400|0)+' dygn'}
 function render(){
-if(!V[view])view='home';
-$('#v').innerHTML=V[view]();
+if(!V[view]||view=='rep')view='home';
+$('#v').innerHTML=S.role?V.rep():V[view]();
 $$('#nav button').forEach(b=>{const c=b.dataset.v==view;b.classList.toggle('cur',c);c?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current')});
 }
 
@@ -767,6 +807,47 @@ if(!r.busy)return t(r.msg+(r.ok?' Titta i inkorgen, och i skräpposten om det in
 t('Mejlservern svarar inte. Försök igen om en stund.');
 }finally{b.disabled=false}
 }
+// Huvudenheten: skapa en kod till repeatern och visa vad som ska göras i den andra enheten.
+async function rptNew(){
+if(S.rpt.on&&!confirm('Skapa en ny kod? Repeatern kopplas ifrån tills den nya koden är inskriven i den.'))return;
+const r=await api('/api/rpt/new',{x:1});if(!r.ok)return toast(r.err);
+await load(true);
+const c=r.code.match(/.{4}/g).join(' ');
+df.innerHTML=`<h3>Anslut repeatern</h3>
+<label>Kod till repeatern</label><div class="code" style="font-size:20px;font-weight:700;letter-spacing:.04em"><span id="rco">${c}</span></div>
+<p class="hint" style="margin:8px 0 0">Koden visas bara nu. Skriv upp den. Tappar du bort den skapar du en ny.</p>
+<ol style="margin:14px 0 0;padding-left:22px;display:grid;gap:10px">
+<li>Installera samma version, v${S.fw}, i den andra enheten och ge den ström.</li>
+<li>Är den ny: anslut telefonen till dess WiFi-nät 433-Gateway, välj ditt hemnätverk, välj Repeater och skriv koden.</li>
+<li>Är den redan inställd som gateway: öppna Inställningar i den och tryck Gör den här enheten till repeater.</li></ol>
+<p id="rst" style="margin:16px 0 0;font-weight:600" aria-live="polite">Väntar på repeatern…</p>
+<div class="dfoot"><span class="sp"></span><button type="button" class="btn" data-x="no">Klar</button></div>`;
+df.onclick=e=>{if(e.target.dataset.x=='no'){dlg.close();load(true)}};
+dlg.showModal();
+const t=$('#rst',df);
+while(dlg.open&&t.isConnected){
+await new Promise(r=>setTimeout(r,2000));
+if(!t.isConnected)return;
+if(S.rpt.up){t.textContent='Repeatern är ansluten.';return}
+}
+}
+// Skriv in huvudenhetens kod: gör enheten till repeater, eller byt kod i en repeater.
+function rptCode(){
+openDlg(S.role?'Byt kod':'Gör den här enheten till repeater',`
+${S.role?'':`<p class="hint" style="margin:8px 0 0">Enheten blir en extra antenn åt huvudenheten och får adressen 433-repeater.local. ${S.dev.length||S.smk.length||S.rule.length?'<b>Enheter, scheman, regler och brandlarm i den här enheten slutar att gälla</b>, men ligger kvar och kommer tillbaka om du stänger av repeatern.':''}</p>
+<p class="hint" style="margin:8px 0 0">Skapa först koden i huvudenheten, under Inställningar, Repeater.</p>`}
+<label for="frc">Kod från huvudenheten</label><input id="frc" class="cds" type="text" required maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Tolv tecken" style="font-size:18px">`,
+()=>rptRole(1,val('frc')));
+}
+async function rptRole(role,code){
+const r=await api('/api/rpt/role',{role,code:code||''});
+if(!r.ok)return r;
+const to=role?RPT:GW;
+df.innerHTML=`<h3>Enheten startar om</h3><p style="margin:10px 0 0">Den finns snart på <a href="${to}">${to}</a>. Samma användarnamn och lösenord gäller.</p>`;
+df.onclick=null;if(!dlg.open)dlg.showModal();
+setTimeout(()=>location.href=to,15000);
+return new Promise(()=>{});
+}
 let curInp=-1;
 function inpDlg(d){
 const n=!d;curInp=d?d.id:-1;d=d||{id:-1,name:'',code:0,unit:0,proto:0};
@@ -861,8 +942,15 @@ if(a=='inpedit')return inpDlg(inp(id));
 if(a=='saveset'){const r=await api('/api/settings',{lat:$('#slat').value,lon:$('#slon').value,tz:$('#stz').value});return toast(r.ok?'Plats och tid sparade.':r.err)}
 if(a=='savepw'){const r=await api('/api/password',{old:$('#po').value,new:$('#pn').value});toast(r.ok?'Lösenordet är bytt.':r.err);if(r.ok)$('#po').value=$('#pn').value='';return}
 if(a=='logout'){await api('/api/logout',{x:1});return showLogin()}
-if(a=='reboot'){if(confirm('Starta om 433 Gateway?')){await api('/api/reboot',{x:1});toast('Startar om. Sidan laddas om strax.');setTimeout(()=>location.reload(),9000)}return}
+if(a=='reboot'){if(confirm('Starta om enheten?')){await api('/api/reboot',{x:1});toast('Startar om. Sidan laddas om strax.');setTimeout(()=>location.reload(),9000)}return}
 if(a=='savewifi'){const ss=$('#wss').value.trim();if(!ss)return toast('Ange nätverkets namn.');if(confirm('Gatewayen startar om och ansluter till '+ss+'. Fortsätta?')){const r=await api('/api/wifi',{ssid:ss,pass:$('#wpw').value});toast(r.ok?'Sparat. Gatewayen startar om.':r.err)}return}
+if(a=='rptnew')return rptNew();
+if(a=='rptcode')return rptCode();
+if(a=='rptoff'){if(!confirm('Stänga av repeatern? Enheten startar om som vanlig gateway på 433-gateway.local.'))return;
+const er=$('#rer');er.hidden=true;b.disabled=true;toast('Kontrollerar att namnet 433-gateway.local är ledigt.');
+let r;try{r=await rptRole(0)}finally{b.disabled=false}
+if(!r.ok){er.hidden=false;er.textContent=r.err;$('#toast').hidden=true}return}
+if(a=='rptdel'){if(confirm('Ta bort repeatern? Den slutar att fungera tills den får en ny kod.')){const r=await api('/api/rpt/del',{x:1});toast(r.ok?'Repeatern är borttagen.':r.err);load(true)}return}
 if(a=='mailset')return mailDlg();
 if(a=='mailtest')return mailTest(e.target);
 if(a=='radiotest')return radioDlg();
@@ -875,6 +963,7 @@ $('#v').addEventListener('change',async e=>{
 const b=e.target,row=b.closest('[data-id]'),id=row&&+row.dataset.id,a=b.dataset.a;
 if(a=='dim')return setDev(dev(id),1,+b.value);
 if(a=='fwfile')return fwCheck(b.files[0]);
+if(a=='rptrelay'){S.rpt.relay=b.checked?1:0;return api('/api/rpt/set',{relay:S.rpt.relay})}
 if(a=='theme'){const r=document.documentElement;b.value?r.dataset.theme=b.value:delete r.dataset.theme;try{b.value?localStorage.setItem('ngw-theme',b.value):localStorage.removeItem('ngw-theme')}catch(e){}return}
 if(a=='schen'){const s=S.sch.find(s=>s.id==id);s.en=b.checked?1:0;return api('/api/sch/save',s)}
 if(a=='sren'){const s=S.srule.find(s=>s.id==id);s.en=b.checked?1:0;return api('/api/srule/save',s)}
@@ -928,13 +1017,14 @@ static const char SETUP_HTML[] PROGMEM = R"NGW(<!doctype html>
 :root{--bg:#E7ECEA;--paper:#FBFCFB;--ink:#14211E;--mute:#5C6B66;--line:#CBD5D1;--tx:#D6453B;--press:#DCE3E0}
 @media(prefers-color-scheme:dark){:root{--bg:#0F1614;--paper:#18221F;--ink:#E6EEEB;--mute:#93A39D;--line:#2B3934;--press:#24322D}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 main{max-width:440px;margin:0 auto;padding:22px 16px 40px}
 .mark{font-weight:800;font-size:19px;letter-spacing:-.02em;display:flex;align-items:center;gap:9px}
 .mark i{height:26px;padding:0 7px;border-radius:8px;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-style:normal;font-size:14px;letter-spacing:0;font-variant-numeric:tabular-nums}
 h1{font-size:27px;line-height:1.15;letter-spacing:-.025em;margin:22px 0 8px}
 p{margin:0 0 14px;color:var(--mute)}
-button,input{font:inherit;color:inherit}
+button,input,select{font:inherit;color:inherit}
 .nets{display:grid;gap:6px;margin:14px 0}
 .net{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:1.5px solid transparent;background:var(--paper);border-radius:12px;padding:13px 14px;cursor:pointer}
 .net.sel{border-color:var(--ink)}
@@ -944,7 +1034,7 @@ button,input{font:inherit;color:inherit}
 .sig i{width:3px;background:var(--line);border-radius:1px}
 .sig i.o{background:var(--ink)}
 label{display:block;font-size:14px;font-weight:600;margin:14px 0 6px}
-input[type=text],input[type=password]{width:100%;padding:11px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--paper)}
+input[type=text],input[type=password],select{width:100%;padding:11px 12px;border:1.5px solid var(--line);border-radius:10px;background:var(--paper)}
 input:focus{border-color:var(--ink);outline:0}
 .btn{border:1.5px solid var(--ink);background:var(--ink);color:var(--paper);font-weight:650;border-radius:999px;padding:11px 20px;cursor:pointer}
 .btn.q{background:transparent;color:var(--ink)}
@@ -964,6 +1054,8 @@ input:focus{border-color:var(--ink);outline:0}
 <form id="f">
 <label for="ssid">Nätverkets namn</label><input id="ssid" type="text" required maxlength="32" autocapitalize="off">
 <label for="pass">WiFi-lösenord</label><input id="pass" type="password" maxlength="64">
+<div id="rol"><label for="role">Enheten ska vara</label><select id="role"><option value="0">Gateway, huvudenheten</option><option value="1">Repeater till en gateway som redan finns</option></select>
+<div id="rcw" hidden><label for="rcode">Kod från huvudenheten</label><input id="rcode" type="text" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Tolv tecken"><p style="margin-top:8px;font-size:14.5px">Skapa koden i huvudenheten, under Inställningar, Repeater.</p></div></div>
 <label for="apw" id="apwl">Välj ett lösenord för 433 Gateway</label><input id="apw" type="password" required minlength="6" autocomplete="new-password">
 <p id="apwh" style="margin-top:8px;font-size:14.5px">Minst sex tecken. Du loggar sedan in med användarnamnet admin och det här lösenordet.</p>
 <p class="err" id="err" hidden></p>
@@ -972,19 +1064,20 @@ input:focus{border-color:var(--ink);outline:0}
 </div>
 <div id="s2" hidden>
 <h1>Sparat. Gatewayen startar om.</h1>
-<p>Den ansluter nu till <b id="okn"></b>. Anslut din telefon eller dator till samma nätverk och öppna <b>http://433-gateway.local</b></p>
-<p>Om gatewayen inte kommer in på nätverket inom en minut börjar lysdioderna blinka igen, och WiFi-nätet 433-Gateway kommer tillbaka så att du kan försöka på nytt.</p>
+<p>Den ansluter nu till <b id="okn"></b>. Anslut din telefon eller dator till samma nätverk och öppna <b id="oka">http://433-gateway.local</b></p>
+<p>Om gatewayen inte kommer in på nätverket inom en minut börjar lysdioderna blinka igen, och WiFi-nätet <span id="okw">433-Gateway</span> kommer tillbaka så att du kan försöka på nytt.</p>
 </div>
 </main>
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let conf=false;
+let conf=false,rep=0;
+$('#role').onchange=()=>{rep=+$('#role').value;$('#rcw').hidden=!rep;$('#rcode').required=!!rep;$('#apwl').textContent=rep?'Välj ett lösenord för repeatern':'Välj ett lösenord för 433 Gateway'};
 async function scan(){
 $('#nets').innerHTML='<p>Söker efter nätverk…</p>';
 try{
-const r=await (await fetch('/api/scan')).json();conf=r.configured;
-if(conf){$('#apwl').textContent='Lösenordet till 433 Gateway';$('#apwh').textContent='Gatewayen är redan inställd. Ange dess lösenord för att byta WiFi-nätverk.'}
+const r=await (await fetch('/api/scan')).json();conf=r.configured;$('#rol').hidden=conf;if(conf)rep=r.role;
+if(conf){$('#role').value=0;$('#rcode').required=false;$('#apwl').textContent=rep?'Lösenordet till repeatern':'Lösenordet till 433 Gateway';$('#apwh').textContent='Gatewayen är redan inställd. Ange dess lösenord för att byta WiFi-nätverk.'}
 $('#nets').innerHTML=r.nets.length?r.nets.map(n=>{const b=n.rssi>-60?4:n.rssi>-70?3:n.rssi>-80?2:1;
 return `<button type="button" class="net" data-s="${esc(n.ssid)}"><b>${esc(n.ssid)}</b><small>${n.lock?'Lösenord krävs':'Öppet'}</small><span class="sig">${[1,2,3,4].map(i=>`<i class="${i<=b?'o':''}" style="height:${3+i*3}px"></i>`).join('')}</span></button>`}).join(''):'<p>Hittade inga nätverk. Flytta gatewayen närmare routern och sök igen.</p>';
 }catch(e){$('#nets').innerHTML='<p class="err">Sökningen misslyckades. Försök igen.</p>'}
@@ -993,8 +1086,8 @@ $('#nets').onclick=e=>{const b=e.target.closest('.net');if(!b)return;document.qu
 $('#rescan').onclick=scan;
 $('#f').onsubmit=async e=>{
 e.preventDefault();
-const r=await (await fetch('/api/setup',{method:'POST',body:new URLSearchParams({ssid:$('#ssid').value,pass:$('#pass').value,adminpw:$('#apw').value})})).json();
-if(r.ok){$('#okn').textContent=$('#ssid').value;$('#s1').hidden=true;$('#s2').hidden=false}
+const r=await (await fetch('/api/setup',{method:'POST',body:new URLSearchParams({ssid:$('#ssid').value,pass:$('#pass').value,adminpw:$('#apw').value,role:rep,code:$('#rcode').value})})).json();
+if(r.ok){if(rep){$('#oka').textContent='http://433-repeater.local';$('#okw').textContent='433-Repeater'}$('#okn').textContent=$('#ssid').value;$('#s1').hidden=true;$('#s2').hidden=false}
 else{$('#err').hidden=false;$('#err').textContent=r.err||'Det gick inte att spara.'}
 };
 scan();
