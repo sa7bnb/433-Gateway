@@ -25,7 +25,9 @@ Andra självlärande Nexa-produkter och kompatibla märken använder samma proto
 
 Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägger upp en egen kod som mottagaren lär sig, precis som när man parar en vanlig fjärrkontroll. Det gäller även Biltema, där gatewayen räknar fram koderna, eller spelar in dem från en riktig fjärrkontroll. Gatewayen kan också lyssna på fjärrkontroller och sensorer och låta dem styra andra enheter.
 
-Aktuell version: **v1.04** (firmware), **v1.0** (kretskort)
+Räcker inte radion till hela huset kan en andra enhet med samma firmware bli **repeater**, till exempel på en annan våning. Se [Repeater](#repeater).
+
+Aktuell version: **v1.05** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
@@ -48,7 +50,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 ## Innehåll
 
 - [Stöd projektet](#stöd-projektet)
-- [Funktioner](#funktioner-i-v104)
+- [Funktioner](#funktioner-i-v105)
 - [Hårdvara](#hårdvara)
 - [Bygga och flasha](#bygga-och-flasha)
 - [Första start](#första-start)
@@ -57,6 +59,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - [Mejl vid brandlarm](#mejl-vid-brandlarm)
 - [Temperatursensorer](#temperatursensorer)
 - [Frekvensjustering](#frekvensjustering)
+- [Repeater](#repeater)
 - [Lysdioder](#lysdioder)
 - [Fabriksåterställning](#fabriksåterställning)
 - [Uppdatera firmware via WiFi](#uppdatera-firmware-via-wifi)
@@ -76,7 +79,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
 | `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v1.04
+## Funktioner i v1.05
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -91,6 +94,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - Brandvarnare Biltema art.nr 21-8005: eget namn på varje, larm överst i portalen tills någon kvitterar, och regler som till exempel tänder lampor.
 - Mejl vid brandlarm via Gmail, med ämnet "Brandlarm - " och brandvarnarens namn.
 - Frekvensjustering: varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens mäts när den läggs till, utom Telldus-sensorernas. Mottagaren ställs in efter de uppmätta, och uttagen styrs på fjärrkontrollens frekvens.
+- Repeater: en andra enhet hör och sänder åt huvudenheten över WiFi, för bättre räckvidd. Allt styrs fortfarande från huvudenhetens portal.
 - Användare: en administratör och upp till fem vanliga användare. Administratören väljer vilka enheter varje användare får styra.
 - Inloggning som ligger kvar i webbläsaren i ett år.
 - Första start som öppen åtkomstpunkt med sökning efter WiFi-nät.
@@ -99,7 +103,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - Firmwareuppdatering via WiFi med versionskontroll.
 - Fabriksåterställning med BOOT-knappen.
 
-Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler, 8 sensorer, 16 sensorregler, 8 brandvarnare. En Telldus F007TPH räknas som två sensorer om du lägger till både givaren i lådan och proben.
+Gränser: 32 enheter, 32 scheman, 16 sändare, 24 regler, 8 sensorer, 16 sensorregler, 8 brandvarnare. En Telldus F007TPH räknas som två sensorer om du lägger till både givaren i lådan och proben. En repeater per huvudenhet.
 
 ## Hårdvara
 
@@ -155,7 +159,7 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
-5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,53 MB), och det behövs två app-partitioner för uppdatering via WiFi.
+5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,56 MB), och det behövs två app-partitioner för uppdatering via WiFi.
 6. Ladda upp.
 
 Inga bibliotek behövs utöver ESP32-kärnan.
@@ -164,7 +168,7 @@ Inga bibliotek behövs utöver ESP32-kärnan.
 
 1. En nyflashad gateway startar WiFi-nätet `433-Gateway` utan lösenord. Båda lysdioderna blinkar.
 2. Anslut till nätet. Inställningssidan öppnas automatiskt, annars går du till `http://192.168.4.1`.
-3. Välj ditt hemnätverk, ange WiFi-lösenordet och välj ett lösenord för gatewayen (minst sex tecken).
+3. Välj ditt hemnätverk, ange WiFi-lösenordet och välj ett lösenord för gatewayen (minst sex tecken). Låt **Enheten ska vara** stå på Gateway, om det inte är en [repeater](#repeater).
 4. Gatewayen startar om och ansluter. Öppna `http://433-gateway.local` eller gatewayens IP-adress.
 5. Logga in med användarnamnet `admin` och lösenordet du valde.
 
@@ -351,6 +355,39 @@ Under **Inställningar** visar **Testa mottagning** vilken frekvens och bandbred
 
 Under **Inställningar** lägger administratören upp användare och väljer vilka enheter var och en får styra. En vanlig användare kan tända, släcka och dimra sina enheter och byta sitt eget lösenord, men ser inga scheman, regler eller inställningar.
 
+### Repeater
+
+En repeater är en andra enhet med samma kretskort och samma firmware. Den fungerar som en extra antenn åt huvudenheten: det den hör skickas till huvudenheten, och det huvudenheten sänder sänds även från repeatern. Enheterna pratar med varandra över ditt WiFi, så repeatern ska stå där WiFi når men 433 MHz inte räcker till.
+
+| | Huvudenheten | Repeatern |
+|---|---|---|
+| Adress | `http://433-gateway.local` | `http://433-repeater.local` |
+| Portal | Som vanligt | En sida med status och inställningar för repeatern |
+| Enheter, scheman, regler, larm och mejl | Ja | Nej, allt sköts av huvudenheten |
+
+<img src="img/repeater.png" width="230" alt="Repeaterns sida i portalen">
+
+**Lägga till en repeater**
+
+1. Installera samma version i båda enheterna, v1.05 eller senare.
+2. Öppna huvudenheten, gå till **Inställningar > Repeater** och tryck **Lägg till repeater**. Skriv upp koden på tolv tecken, den visas bara en gång.
+3. Är den andra enheten ny: anslut till dess WiFi-nät `433-Gateway`, välj ditt hemnätverk, välj **Repeater till en gateway som redan finns** och skriv koden.
+4. Är den redan inställd som gateway: öppna **Inställningar > Repeater** i den, tryck **Gör den här enheten till repeater** och skriv koden. Enheter och regler som fanns i den slutar att gälla, men ligger kvar.
+5. Huvudenheten visar **Ansluten** när de har hittat varandra. Båda ska vara på samma nätverk.
+
+**Stänga av repeatern**
+
+Tryck **Stäng av repeatern** på repeaterns sida. Enheten startar om som vanlig gateway på `http://433-gateway.local`, och enheter och regler som fanns i den innan kommer tillbaka. Innan dess letar den efter en annan enhet med det namnet på nätverket. Finns det en visas ett felmeddelande, och enheten är kvar i repeaterläge.
+
+**Så fungerar det**
+
+- Ett kommando sänds först från huvudenheten och sedan från repeatern, aldrig samtidigt. Det tar därför ungefär dubbelt så lång tid.
+- Hör båda samma knapptryck räknas det en gång.
+- **Sänd fjärrkontrollernas tryck vidare** gör att ett tryck som ena enheten hör sänds från den andra när knappen släpps. Det gäller fjärrkontroller som är tillagda som enhet eller sändare. Dimrar är undantagna, eftersom ett extra tryck kan ändra ljusstyrkan. Det går att stänga av under **Inställningar > Repeater**.
+- Brandvarnare som bara repeatern hör larmar i huvudenheten som vanligt, och har förtur även i repeatern. Är WiFi nere när det larmar försöker repeatern skicka larmet i tio minuter.
+- Tappar enheterna kontakten fortsätter huvudenheten på egen hand. Startsidan visar att repeatern inte svarar, och repeaterns gröna lysdiod blinkar långsamt.
+- Trafiken mellan enheterna går över UDP på port 4330 och är signerad med en nyckel från koden, så ingen utan koden kan styra dem. Innehållet är inte krypterat.
+
 ## Lysdioder
 
 | Mönster | Betydelse |
@@ -359,6 +396,7 @@ Under **Inställningar** lägger administratören upp användare och väljer vil
 | Grön blinkar | Ansluter till WiFi |
 | Röd lyser kort | Sänder |
 | Grön blinkar till | Giltigt paket mottaget |
+| Grön blinkar en gång i sekunden | Repeatern har ingen kontakt med huvudenheten |
 | Båda blinkar snabbt | BOOT hålls in, fabriksåterställning på väg |
 | Båda lyser fast | Fabriksåterställd, släpp knappen |
 
@@ -378,6 +416,8 @@ Håll BOOT-knappen på XIAO-kortet intryckt i 20 sekunder. Allt raderas: enheter
 3. Portalen visar vilken version filen innehåller och om den är nyare, samma eller äldre än den installerade.
 4. Tryck **Uppdatera firmware**. Gatewayen startar om med den nya versionen.
 
+Har du en repeater uppdaterar du båda enheterna till samma version. Repeatern uppdateras på sin egen sida, `http://433-repeater.local`.
+
 Enheter, scheman, regler och användare finns kvar. En fil som inte är en 433 Gateway-firmware avvisas, både av portalen och av gatewayen själv.
 
 ## Versionshantering
@@ -391,11 +431,12 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 | v1.02 | 2026-12-27 | Frekvensjustering: mäter fjärrkontrollers, sensorers och brandvarnares frekvens, ställer in mottagaren efter dem och sänder till uttagen på fjärrkontrollens frekvens |
 | v1.03 | 2026-12-27 | Temperatur- och fuktsensor Telldus F007TPH, med inbyggd givare och prob på sladd |
 | v1.04 | 2026-12-27 | En lyssning efter brandvarnare som har väntat på ett Telldus-paket tas igen direkt efteråt |
+| v1.05 | 2026-12-28 | Repeater för bättre räckvidd: en andra enhet hör och sänder åt huvudenheten. Rättat: Nexa-koderna sändes utan själva koden, bara med start och stopp |
 
 ## Ändra webbgränssnittet
 
 > [!IMPORTANT]
-> Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet och frekvensjusteringen ur portalen.
+> Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet, frekvensjusteringen och repeatern ur portalen.
 
 I v1.0 var `web_ui.h` genererad. Redigera källfilerna i mappen `web` och bygg om:
 
@@ -411,6 +452,11 @@ python3 build_web_ui.py
 
 ## Kända begränsningar
 
+- Repeatern är provad i simulering med två enheter, men inte på hårdvara. Hur mycket den förbättrar räckvidden är inte uppmätt.
+- Rättningen av Nexa-sändningen i v1.05 är kontrollerad i simulering, men inte mot en riktig mottagare.
+- En huvudenhet kan ha en repeater, och båda måste vara på samma WiFi-nätverk.
+- Med repeater kan ett tryck på Av ungefär en sekund efter På missas, eftersom enheterna då sänder det första trycket vidare. Tryck en gång till.
+- Med repeater räknas två snabba tryck på samma knapp som ett om det andra kommer medan enheterna sänder.
 - Provad på en XIAO ESP32-C5: sändning, parning och inläsning av fjärrkontroller för Nexa och Biltema fungerar. XIAO ESP32-C3 är inte provad. Scheman, automationer och uppdatering via WiFi är inte provade på hårdvara.
 - CC1101-registren är valda efter datablad. Räckvidden är inte uppmätt, och mottagningens AGC-värden kan behöva justeras.
 - Frekvensjusteringen är provad i simulering, men inte på gatewayens egen radio. Hur mycket den påverkar räckvidden är inte uppmätt.
