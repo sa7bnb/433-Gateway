@@ -27,7 +27,7 @@ Gatewayen uppträder som en fjärrkontroll. För Nexa får varje enhet du lägge
 
 Räcker inte radion till hela huset kan en andra enhet med samma firmware bli **repeater**, till exempel på en annan våning. Se [Repeater](#repeater).
 
-Aktuell version: **v1.05** (firmware), **v1.0** (kretskort)
+Aktuell version: **v1.06** (firmware), **v1.0** (kretskort)
 
 <p>
   <img src="img/hem.png" width="230" alt="Startsidan med favoriter">
@@ -57,6 +57,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - [Använda portalen](#använda-portalen)
 - [Brandvarnare](#brandvarnare)
 - [Mejl vid brandlarm](#mejl-vid-brandlarm)
+- [MQTT brandvarnare, till exempel Homey Pro](#mqtt-brandvarnare-till-exempel-homey-pro)
 - [Temperatursensorer](#temperatursensorer)
 - [Frekvensjustering](#frekvensjustering)
 - [Repeater](#repeater)
@@ -79,7 +80,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 | `biltema-koder.md` | De 25 färdiga Biltema-koderna som gatewayen delar ut |
 | `433-Gateway-dokumentation.pdf` | Systemdokumentation med text och bilder |
 
-## Funktioner i v1.05
+## Funktioner i v1.06
 
 - Sändning och mottagning av Nexas självlärande protokoll. Samma protokoll används av bland annat Proove, Anslut, Telldus, Luxorparts, KlikAanKlikUit, Intertechno och HomeEasy.
 - Biltema fjärrströmbrytare 35-0136: egen kod per enhet eller inspelning av en fjärrkontrolls koder, sändning och parning. Läget i portalen följer med när den riktiga fjärrkontrollen används.
@@ -93,6 +94,7 @@ Det är en värvningslänk. När du använder den stöttar du mig, så att jag k
 - Sensorregler: en enhet styrs av temperatur eller luftfuktighet, till exempel en fläkt som startar över 65 % och stannar under 60 %.
 - Brandvarnare Biltema art.nr 21-8005: eget namn på varje, larm överst i portalen tills någon kvitterar, och regler som till exempel tänder lampor.
 - Mejl vid brandlarm via Gmail, med ämnet "Brandlarm - " och brandvarnarens namn.
+- MQTT vid brandlarm: larmet skickas vidare till en MQTT-broker, så att till exempel Homey Pro kan starta ett flöde.
 - Frekvensjustering: varje fjärrkontrolls, sensors och brandvarnares verkliga frekvens mäts när den läggs till, utom Telldus-sensorernas. Mottagaren ställs in efter de uppmätta, och uttagen styrs på fjärrkontrollens frekvens.
 - Repeater: en andra enhet hör och sänder åt huvudenheten över WiFi, för bättre räckvidd. Allt styrs fortfarande från huvudenhetens portal.
 - Användare: en administratör och upp till fem vanliga användare. Administratören väljer vilka enheter varje användare får styra.
@@ -159,7 +161,7 @@ Stiftordningen på 8-stiftsmoduler varierar mellan tillverkare. Kontrollera mär
 2. Hämta repot, till exempel med `git clone https://github.com/sa7bnb/433-Gateway.git`, och öppna `433-Gateway/433-Gateway.ino`. Filen `web_ui.h` måste ligga i samma mapp.
 3. Välj kort: `XIAO_ESP32C3` eller `XIAO_ESP32C5`. Saknas de i listan fungerar även `ESP32C3 Dev Module` respektive `ESP32C5 Dev Module`.
 4. Sätt **Tools > USB CDC On Boot** till **Enabled**. D6 och D7 används till lysdioderna och får inte vara UART.
-5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,56 MB), och det behövs två app-partitioner för uppdatering via WiFi.
+5. Välj partitionsschemat **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**. Programmet får inte plats i standardvalets 1,25 MB (på C5 blir det 1,57 MB), och det behövs två app-partitioner för uppdatering via WiFi.
 6. Ladda upp.
 
 Inga bibliotek behövs utöver ESP32-kärnan.
@@ -272,6 +274,33 @@ Så hämtar du ett applösenord:
 - Applösenordet sparas okrypterat i gatewayen och visas aldrig i portalen. Det kan när som helst tas bort på Google-kontot. Använd gärna ett eget Gmail-konto för gatewayen.
 - Andra mejlservrar fungerar om de tar emot TLS direkt vid anslutning, oftast port 465.
 
+### MQTT brandvarnare, till exempel Homey Pro
+
+När en brandvarnare larmar skickar gatewayen ett MQTT-meddelande. Homey Pro kan ta emot det och starta ett flöde. Det fungerar vid sidan av larmet i portalen, mejlet och reglerna, och även för brandvarnare som bara repeatern hör.
+
+<img src="img/mqtt.png" width="230" alt="Inställningarna för MQTT">
+
+Du behöver en MQTT-broker i hemnätet och appen MQTT Client i Homey, ansluten till samma broker.
+
+1. Öppna inställningarna för MQTT Client i Homey och se vilken adress, port och inloggning som används.
+2. Gå till **Inställningar > MQTT brandvarnare** i gatewayens portal, tryck **Ställ in MQTT** och skriv samma uppgifter. Står det `localhost` eller `127.0.0.1` i Homey anger du Homeys egen IP-adress.
+3. Skapa ett flöde i Homey. Under **När** väljer du MQTT Client och kortet som startar när ett meddelande tas emot. Skriv ämnet `433-gateway/brandlarm`.
+4. Under **Då** väljer du vad som ska hända. Taggen med meddelandet innehåller brandvarnarens namn.
+5. Tryck **Skicka testmeddelande** i portalen och se att flödet startar.
+
+| | |
+|---|---|
+| Ämne (topic) | `433-gateway/brandlarm`, går att ändra |
+| Meddelande | Brandvarnarens namn, till exempel `Kök`. Testmeddelandet är `Test från 433 Gateway` |
+| QoS och retain | QoS 1, inte retain |
+| Protokoll | MQTT 3.1.1 utan TLS, normalt port 1883 |
+
+- Ett tryck på testknappen skickas också, eftersom gatewayen inte kan skilja det från ett riktigt larm.
+- Varje larm ger ett meddelande. Larmar brandvarnaren igen efter 30 sekunders tystnad kommer ett nytt, även om ingen har kvitterat.
+- Svarar inte brokern görs nya försök i en halvtimme, även efter en omstart, eller tills någon kvitterar.
+- Att brokern har tagit emot meddelandet betyder inte att flödet i Homey har körts. Prova hela vägen med brandvarnarens testknapp.
+- Uppgifterna sparas och skickas okrypterat. Ge gatewayen ett eget lösenord i brokern om det går.
+
 ### Sensorregler
 
 Under **Automationer > Temperatur och luftfuktighet** väljer du sensor, mätvärde, gräns och vad enheten ska göra. Regeln slår till en gång när gränsen passeras. Kryssa i återgång för att göra motsatsen när värdet har vänt, till exempel på över 65 % och av under 60 %. Avståndet mellan gränserna gör att enheten inte slår av och på hela tiden.
@@ -363,7 +392,7 @@ En repeater är en andra enhet med samma kretskort och samma firmware. Den funge
 |---|---|---|
 | Adress | `http://433-gateway.local` | `http://433-repeater.local` |
 | Portal | Som vanligt | En sida med status och inställningar för repeatern |
-| Enheter, scheman, regler, larm och mejl | Ja | Nej, allt sköts av huvudenheten |
+| Enheter, scheman, regler, larm, mejl och MQTT | Ja | Nej, allt sköts av huvudenheten |
 
 <img src="img/repeater.png" width="230" alt="Repeaterns sida i portalen">
 
@@ -432,11 +461,12 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 | v1.03 | 2026-12-27 | Temperatur- och fuktsensor Telldus F007TPH, med inbyggd givare och prob på sladd |
 | v1.04 | 2026-12-27 | En lyssning efter brandvarnare som har väntat på ett Telldus-paket tas igen direkt efteråt |
 | v1.05 | 2026-12-28 | Repeater för bättre räckvidd: en andra enhet hör och sänder åt huvudenheten. Rättat: Nexa-koderna sändes utan själva koden, bara med start och stopp |
+| v1.06 | 2026-12-29 | Brandlarm skickas vidare med MQTT, till exempel till Homey Pro |
 
 ## Ändra webbgränssnittet
 
 > [!IMPORTANT]
-> Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet, frekvensjusteringen och repeatern ur portalen.
+> Ändringarna från och med v1.01 är gjorda direkt i `433-Gateway/web_ui.h`. Mappen `web` och `build_web_ui.py` finns inte i repot. Bygger du om från en äldre `web/app.html` försvinner sensorerna, brandvarnarna, mejlet, MQTT, frekvensjusteringen och repeatern ur portalen.
 
 ## Kända begränsningar
 
@@ -452,6 +482,7 @@ Versionen sätts på ett ställe, `FW_VERSION` överst i `433-Gateway.ino`. Höj
 - Nexa självlärande och Biltema 35-0136. Äldre system med kodhjul och andra märkens protokoll stöds inte än.
 - Temperatursensorn Telldus F007TPH är provad med gatewayen och fungerar. Biltema 84-0815 är bara provad mot en inspelad signal, och sensorreglerna bara i simulering.
 - Brandvarnarstödet är provat mot inspelade paket, och gatewayens egen radio hör dem. Larm vid riktig rök är inte provat.
+- MQTT är provat i simulering mot en riktig MQTT-broker, men inte på hårdvara eller mot Homey.
 - Mejlutskicket är provat mot en simulerad mejlserver, men inte med ett riktigt Gmail-konto.
 - Brandvarnare hörs inte medan gatewayen är strömlös, och inte de första sekunderna efter en omstart.
 - Biltema-stödet bygger på mätningar av en enda fjärrkontroll.
