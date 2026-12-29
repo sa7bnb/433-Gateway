@@ -23,6 +23,7 @@
     v1.05 2026-12-28  Repeater: en andra enhet med samma firmware, 433-repeater.local, blir en extra antenn åt
                       huvudenheten över WiFi (se LNK_PORT).
                       Rättat: Nexa-koderna sändes utan sina 32 bitar (se nexaFrame).
+    v1.06 2026-12-29  Brandlarm skickas vidare med MQTT, till exempel till Homey Pro (se mqSend).
 
   433 MHz-gateway för två system:
     Nexa självlärande och kompatibla (Proove, Anslut, Telldus, Luxorparts,
@@ -81,7 +82,7 @@
 #include "esp_random.h"
 #include "web_ui.h"
 
-#define FW_VERSION "1.05"
+#define FW_VERSION "1.06"
 #define FW_BUILD   __DATE__ " " __TIME__
 // Märke som ligger i den kompilerade .bin-filen. Uppdateringen via WiFi letar efter det
 // för att se att filen är en 433 Gateway-firmware och vilken version den innehåller.
@@ -273,13 +274,15 @@ struct Sensor  { uint8_t used, code, ch, frq; char name[32]; };   // code: senso
 struct SenRule { uint8_t used, en, sen, what, dir, dev, act, lvl, back, active, rsv[2]; int16_t lim, blim; };
 struct Reading { uint8_t ok, code, ch, batt, hum; int8_t rssi; int16_t temp; uint32_t at; };   // temp i tiondels grader, hum 0 = saknas
 struct Smoke    { uint8_t used, frq, rsv[2]; uint32_t code; char name[32]; };
-struct SmokeAl  { uint8_t on, cmd, rsv[2]; uint32_t at; };   // okvitterat larm, sparas. at: klockslag, 0 = okänt
+struct SmokeAl  { uint8_t on, cmd, mq, rsv; uint32_t at; };   // okvitterat larm, sparas. at: klockslag, 0 = okänt. mq: ska skickas med MQTT
 struct SmokeLog { uint8_t ok, cmd, fn; int8_t f[5]; uint32_t code, at; };   // f: senaste avvikelserna i steg om 2 kHz, fn: antal
 struct FrqLog   { uint8_t ok, proto, frq, tries; uint32_t key, at; };
 struct MailCfg  { uint8_t on, rsv; uint16_t port; char host[64], user[72], pass[64], to[200]; };   // to: adresser med komma emellan
 struct MailPend { uint8_t on, cmd, rsv[2]; uint32_t at; char name[32]; };   // brandlarm som ska mejlas, sparas
 struct MailJob  { MailCfg c; MailPend p; int slot, res; uint32_t gen; char msg[120]; };   // slot -1 = testmejl
 struct SmkHit  { uint32_t code; uint8_t cmd; int8_t off; };   // off: avvikelse i steg om 2 kHz
+struct MqCfg    { uint8_t on, rsv; uint16_t port; char host[64], user[64], pass[64], topic[64]; };
+struct MqJob    { MqCfg c; char text[40], msg[120]; int slot, res; uint32_t gen; };   // slot -1 = testmeddelande
 // kind: 0 av, 1 på, 2 dimra, 3 Biltema-kod (code = 24 bitar), 4 Nexa som det hördes (code = 32 bitar)
 // where: 1 härifrån, 2 från repeatern, 3 båda. rel: ett fjärrtryck som sänds vidare
 struct TxCmd   { uint32_t code; uint8_t unit, kind, level, bursts, dev, where, rel; };
@@ -311,6 +314,13 @@ static uint8_t  mailSt[MAX_SMK], mailTries[MAX_SMK];   // mailSt: 0 inget, 1 på
 static uint32_t mailNext[MAX_SMK], mailGen[MAX_SMK], mailAt[MAX_SMK], mailMsgAt = 0;
 static bool     mailTest = false, mailOk = false;
 static char     mailMsg[120] = "";
+static MqCfg    mqCfg;
+static MqJob    mqJob;                     // ägs av mqTask medan mqState är 1
+static volatile uint8_t mqState = 0;       // som mailState
+static uint8_t  mqSt[MAX_SMK], mqTries[MAX_SMK];       // som mailSt
+static uint32_t mqNext[MAX_SMK], mqGen[MAX_SMK], mqAt[MAX_SMK];
+static bool     mqTest = false, mqOk = false;
+static char     mqMsg[120] = "";
 static uint32_t smkSeen[MAX_SMK];          // millis när den senast hördes, 0 = aldrig
 static SmokeLog smkLog[SMK_LOG];
 static uint32_t dbgSmkFrames = 0, dbgSmkBad = 0, dbgSmkPeakAt = 0;   // bad: synkord hört men fel innehåll
@@ -425,6 +435,7 @@ static void saveSmk()  { prefs.putBytes("smk",  smk,   sizeof(smk)); }
 static void saveSmkAl() { prefs.putBytes("smka", smkAl, sizeof(smkAl)); }
 static void saveMail()  { prefs.putBytes("mail",  &mailCfg, sizeof(mailCfg)); }
 static void saveMailP() { prefs.putBytes("mailp", mailP, sizeof(mailP)); }
+static void saveMq()    { prefs.putBytes("mqtt", &mqCfg, sizeof(mqCfg)); }
 static void saveRpt()   { prefs.putBytes("rpt",  &rpt, sizeof(rpt)); }
 static void saveCfg()  { prefs.putBytes("cfg",  &cfg,  sizeof(cfg)); }
 
@@ -437,6 +448,7 @@ static void loadAll() {
   loadBlob("srule", srule, sizeof(srule));
   loadBlob("smk", smk, sizeof(smk));     loadBlob("smka", smkAl, sizeof(smkAl));
   loadBlob("mail", &mailCfg, sizeof(mailCfg)); loadBlob("mailp", mailP, sizeof(mailP));
+  loadBlob("mqtt", &mqCfg, sizeof(mqCfg));
   loadBlob("rpt", &rpt, sizeof(rpt));
   if (isRpt()) {
     // En repeater styr inget själv. Det som fanns i enheten ligger kvar i flashminnet, orört, och kommer
@@ -445,7 +457,9 @@ static void loadAll() {
     memset(inp, 0, sizeof(inp));   memset(rule, 0, sizeof(rule));   memset(sen, 0, sizeof(sen));
     memset(srule, 0, sizeof(srule)); memset(smk, 0, sizeof(smk));   memset(smkAl, 0, sizeof(smkAl));
     memset(&mailCfg, 0, sizeof(mailCfg)); memset(mailP, 0, sizeof(mailP));
+    memset(&mqCfg, 0, sizeof(mqCfg));
   }
+  for (int i = 0; i < MAX_SMK; i++) if (mqCfg.on && smkAl[i].on && smkAl[i].mq) mqSt[i] = 1;   // hann inte iväg före omstarten
   for (int i = 0; i < MAX_SMK; i++) if (mailP[i].on) mailSt[i] = 1;
   if (cfg.magic != CFG_MAGIC) {
     memset(&cfg, 0, sizeof(cfg));
@@ -1010,6 +1024,115 @@ static void handleMail() {
   if (xTaskCreate(mailTask, "mail", 12288, nullptr, 1, nullptr) != pdPASS) { strlcpy(mailJob.msg, "Minnet räckte inte till för att skicka.", sizeof(mailJob.msg)); mailState = 2; }
 }
 
+// =====================================================================
+//  MQTT vid brandlarm, till exempel till Homey Pro
+// =====================================================================
+// Varje larm blir ett meddelande med brandvarnarens namn som text. Gatewayen ansluter till brokern när det
+// larmar, skickar med QoS 1, väntar på kvittensen och kopplar ner. Meddelandet sparas inte i brokern (retain),
+// för då skulle ett gammalt larm komma igen varje gång Homey ansluter. Ett larm som inte har kommit fram
+// ligger kvar i smkAl.mq, även över en omstart, och försöks igen i MQ_GIVEUP eller tills någon kvitterar.
+// Utskicket görs i en egen uppgift, som mejlet. MQTT 3.1.1 utan kryptering, bara till en broker i hemnätet.
+#define MQ_GIVEUP  1800000UL
+static size_t mqStr(uint8_t *b, size_t n, const char *s) {
+  size_t l = strlen(s);
+  b[n++] = l >> 8; b[n++] = l & 255; memcpy(b + n, s, l);
+  return n + l;
+}
+static bool mqWrite(NetworkClient &c, uint8_t type, const uint8_t *b, size_t n) {
+  uint8_t o[320]; size_t k = 0, l = n;
+  if (n + 5 > sizeof(o)) return false;
+  o[k++] = type;
+  do { uint8_t d = l & 127; l >>= 7; o[k++] = d | (l ? 128 : 0); } while (l);
+  memcpy(o + k, b, n); k += n;
+  return c.write(o, k) == k;                             // allt i ett paket
+}
+// Väntar på ett paket av rätt typ och ger dess två första byte. Annat hoppas över.
+static bool mqRead(NetworkClient &c, uint8_t type, uint8_t *d) {
+  uint32_t t0 = millis(), len = 0, got = 0; uint8_t st = 0, t = 0, sh = 0;
+  while (millis() - t0 < 5000) {
+    int ch = c.available() ? c.read() : -1;
+    if (ch < 0) { if (!c.connected()) return false; delay(5); continue; }
+    if (st == 0) { t = ch; len = got = 0; sh = 0; st = 1; continue; }
+    if (st == 1) { len |= (uint32_t)(ch & 127) << sh; sh += 7; if (ch & 128) { if (sh > 21) return false; continue; } st = 2; }
+    else { if (got < 2) d[got] = ch; got++; }
+    if (got < len) continue;
+    if ((t & 0xF0) == type && len >= 2) return true;
+    st = 0;
+  }
+  return false;
+}
+// Ger 0 = framme, 1 = tillfälligt fel, 2 = fel som kräver att inställningarna ändras.
+static int mqSend(const MqCfg &m, const char *text, char *msg, size_t cap) {
+  NetworkClient c;
+  auto fail = [&](int r, const char *t) { strlcpy(msg, t, cap); c.stop(); return r; };
+  size_t hl = strlen(m.host); int ok;
+  if (hl > 6 && !strcasecmp(m.host + hl - 6, ".local")) {                    // sådana namn finns inte i routerns DNS
+    char h[64]; strlcpy(h, m.host, sizeof(h)); h[hl - 6] = 0;
+    IPAddress ip = MDNS.queryHost(h, 2000);
+    if (!(uint32_t)ip) return fail(1, "Hittade ingen enhet med det namnet på nätverket. Prova med IP-adressen.");
+    ok = c.connect(ip, m.port, 5000);
+  } else ok = c.connect(m.host, m.port, 5000);
+  if (!ok) return fail(1, "Fick ingen kontakt med MQTT-brokern. Kontrollera adressen och porten, och att brokern är igång.");
+  uint8_t b[300], d[2] = {0, 0}; size_t n = mqStr(b, 0, "MQTT");
+  b[n++] = 4; b[n++] = 0x02 | (m.user[0] ? 0x80 : 0) | (m.user[0] && m.pass[0] ? 0x40 : 0);   // version 3.1.1, ny session
+  b[n++] = 0; b[n++] = 30;
+  uint8_t mac[6]; WiFi.macAddress(mac);
+  char id[24]; snprintf(id, sizeof(id), "433gateway-%02x%02x%02x", mac[3], mac[4], mac[5]);
+  n = mqStr(b, n, id);
+  if (m.user[0]) { n = mqStr(b, n, m.user); if (m.pass[0]) n = mqStr(b, n, m.pass); }
+  if (!mqWrite(c, 0x10, b, n) || !mqRead(c, 0x20, d)) return fail(1, "MQTT-brokern svarade inte som väntat.");
+  if (d[1] == 4 || d[1] == 5) return fail(2, "MQTT-brokern godkände inte användarnamnet eller lösenordet.");
+  if (d[1]) return fail(1, "MQTT-brokern tog inte emot anslutningen.");
+  n = mqStr(b, 0, m.topic); b[n++] = 0; b[n++] = 1;                          // paket-id 1
+  size_t tl = strlen(text); memcpy(b + n, text, tl); n += tl;
+  if (!mqWrite(c, 0x32, b, n) || !mqRead(c, 0x40, d) || d[0] != 0 || d[1] != 1) return fail(1, "MQTT-brokern tog inte emot meddelandet. Kontrollera att användaren får skriva till ämnet.");
+  mqWrite(c, 0xE0, b, 0); c.stop();
+  strlcpy(msg, "MQTT-brokern har tagit emot meddelandet.", cap);
+  return 0;
+}
+static void mqTask(void *) {
+  mqJob.res = mqSend(mqJob.c, mqJob.text, mqJob.msg, sizeof(mqJob.msg));
+  mqState = 2;
+  vTaskDelete(nullptr);
+}
+static void queueMq(int i) {                             // anroparen sparar smkAl
+  smkAl[i].mq = mqCfg.on; mqSt[i] = mqCfg.on ? 1 : 0;
+  mqGen[i]++; mqTries[i] = 0; mqNext[i] = mqAt[i] = millis();
+}
+static void mqClear() {
+  bool any = false;
+  for (int i = 0; i < MAX_SMK; i++) { mqSt[i] = 0; if (smkAl[i].mq) { smkAl[i].mq = 0; any = true; } }
+  if (any) saveSmkAl();
+}
+static void handleMq() {
+  uint32_t now = millis();
+  if (mqState == 2) {
+    int s = mqJob.slot;
+    strlcpy(mqMsg, mqJob.msg, sizeof(mqMsg)); mqOk = mqJob.res == 0;
+    if (s < 0) mqTest = false;
+    else if (smkAl[s].mq && mqGen[s] == mqJob.gen) {     // annars är larmet kvitterat, eller så har ett nytt kommit
+      if (mqTries[s] < 255) mqTries[s]++;
+      if (mqOk || now - mqAt[s] > MQ_GIVEUP) { smkAl[s].mq = 0; saveSmkAl(); mqSt[s] = mqOk ? 2 : 4; }
+      else {
+        static const uint8_t W[] = { 1, 2, 5, 10, 20 };                      // sekunder till nästa försök
+        mqNext[s] = now + 1000UL * (mqJob.res == 2 ? 60 : mqTries[s] <= 5 ? W[mqTries[s] - 1] : 30);
+        mqSt[s] = 3;
+      }
+    }
+    mqState = 0;
+  }
+  if (mqState || WiFi.status() != WL_CONNECTED) return;
+  int s = -1;
+  if (mqCfg.on) for (int i = 0; i < MAX_SMK; i++)        // det larm som har väntat längst, så att ett nytt inte fastnar bakom ett som inte går fram
+    if (smkAl[i].on && smkAl[i].mq && (int32_t)(now - mqNext[i]) >= 0 && (s < 0 || (int32_t)(mqNext[i] - mqNext[s]) < 0)) s = i;
+  if (s < 0 && !mqTest) return;
+  mqJob.slot = s; mqJob.c = mqCfg; mqJob.res = 1; mqJob.msg[0] = 0;
+  strlcpy(mqJob.text, s < 0 ? "Test från 433 Gateway" : smk[s].name, sizeof(mqJob.text));
+  if (s >= 0) mqJob.gen = mqGen[s];
+  mqState = 1;
+  if (xTaskCreate(mqTask, "mqtt", 6144, nullptr, 1, nullptr) != pdPASS) { strlcpy(mqJob.msg, "Minnet räckte inte till för att skicka.", sizeof(mqJob.msg)); mqState = 2; }
+}
+
 // ----- Brandvarnare -----
 static bool smokeDecode(const uint8_t *b, uint32_t &code, uint8_t &cmd) {
   if (b[0] != 0x49 || (uint8_t)(b[1] + b[2] + b[3] + b[4] + b[5]) != b[6]) return false;
@@ -1055,8 +1178,8 @@ static void onSmoke(uint32_t code, uint8_t cmd, int8_t off, uint32_t age = 0) {
     if (!smkAl[i].on || now - mailAt[i] > 600000) queueMail(i, cmd, age);
     if (!smkAl[i].on) {
       smkAl[i].on = 1; smkAl[i].cmd = cmd; smkAl[i].at = timeValid() ? (uint32_t)time(nullptr) - age / 1000 : 0;
-      saveSmkAl();
-    }
+      queueMq(i); saveSmkAl();
+    } else if (mqCfg.on) { queueMq(i); saveSmkAl(); }     // larmar igen: ett nytt meddelande, som reglerna
     smokeRules(i);
   }
   uint8_t f = smkFrq(smkLog[k]);                         // sist, så att larmet inte väntar på flashminnet
@@ -1114,7 +1237,8 @@ static void handleSmoke() {
   SmkHit h;
   while (smkQ && xQueueReceive(smkQ, &h, 0) == pdTRUE) { if (isRpt()) lnkSmoke(h.code, h.cmd, h.off); else onSmoke(h.code, h.cmd, h.off); }
   linkPoll();                                            // det som repeatern har hört, eller i repeatern: skicka det
-  handleMail();                                          // startar bara utskicket, det går i bakgrunden
+  handleMq();                                            // startar bara utskicken, de går i bakgrunden
+  handleMail();                                          // MQTT först, det går fortast
   processAlarmTx();
 }
 static void smokeInit() {
@@ -2019,6 +2143,7 @@ static void hState() {
   }
   o += ",\"lat\":"; o += String(cfg.lat, 4); o += ",\"lon\":"; o += String(cfg.lon, 4);
   o += ",\"mail\":"; o += mailCfg.on; o += ",\"mailTo\":"; jStr(o, mailCfg.to);
+  if (adm) { o += ",\"mq\":"; o += mqCfg.on; o += ",\"mqHost\":"; jStr(o, mqCfg.host); o += ",\"mqTopic\":"; jStr(o, mqCfg.topic); }
   o += ",\"tz\":"; jStr(o, cfg.tz);
   o += ",\"rxSeq\":"; o += rxSeq + rxSeqSen; o += ",\"txSeq\":"; o += txSeq;
   o += ",\"sen\":["; bool first = true;
@@ -2039,7 +2164,7 @@ static void hState() {
     o += "{\"id\":"; o += i; o += ",\"name\":"; jStr(o, smk[i].name);
     if (adm) { char h[12]; snprintf(h, sizeof(h), "%08lX", (unsigned long)smk[i].code); o += ",\"code\":\""; o += h; o += "\""; frqJson(o, smk[i].frq, FRQ_SMK); }
     o += ",\"age\":"; o += smkSeen[i] ? (int)((millis() - smkSeen[i]) / 1000) : -1;
-    o += ",\"al\":"; o += smkAl[i].on; o += ",\"cmd\":"; o += smkAl[i].cmd; o += ",\"at\":"; o += smkAl[i].at; o += ",\"ml\":"; o += mailSt[i]; o += '}';
+    o += ",\"al\":"; o += smkAl[i].on; o += ",\"cmd\":"; o += smkAl[i].cmd; o += ",\"at\":"; o += smkAl[i].at; o += ",\"ml\":"; o += mailSt[i]; o += ",\"mq\":"; o += mqSt[i]; o += '}';
   }
   o += "],\"dev\":["; first = true;
   for (int i = 0; i < MAX_DEV; i++) {
@@ -2394,7 +2519,7 @@ static void hSmkDel() {
   int id = argInt("id", -1);
   if (id < 0 || id >= MAX_SMK) { sendErr("Brandvarnaren finns inte."); return; }
   if (mailP[id].on) { mailP[id].on = 0; saveMailP(); }
-  mailSt[id] = 0;
+  mailSt[id] = mqSt[id] = 0;
   smk[id].used = 0; smkSeen[id] = 0; memset(&smkAl[id], 0, sizeof(SmokeAl));
   bool any = false; for (int i = 0; i < MAX_SMK; i++) if (smk[i].used) any = true;
   for (int i = 0; i < MAX_RULE; i++) if (rule[i].used && (rule[i].inp == INP_SMK + id || (!any && rule[i].inp == INP_SMK_ANY))) { rule[i].used = 0; revertAt[i] = 0; }
@@ -2466,6 +2591,54 @@ static void hMailTest() {
   if (!mailCfg.pass[0]) { sendErr("Ställ in ett mejlkonto först."); return; }
   if (WiFi.status() != WL_CONNECTED) { sendErr("Gatewayen är inte ansluten till WiFi."); return; }
   mailTest = true; sendOk();
+}
+// ----- MQTT vid brandlarm. Lösenordet lämnas aldrig ut, bara om det finns ett. -----
+static void hMqGet() {
+  if (need(true) < 0) return;
+  String o = "{\"on\":"; o += mqCfg.on; o += ",\"has\":"; o += mqCfg.pass[0] ? 1 : 0;
+  o += ",\"host\":"; jStr(o, mqCfg.host); o += ",\"port\":"; o += mqCfg.port;
+  o += ",\"user\":"; jStr(o, mqCfg.user); o += ",\"topic\":"; jStr(o, mqCfg.topic);
+  o += ",\"busy\":"; o += (mqTest || mqState) ? 1 : 0; o += ",\"ok\":"; o += mqOk ? 1 : 0;
+  o += ",\"msg\":"; jStr(o, mqMsg); o += '}';
+  sendJson(200, o);
+}
+static void hMqSave() {
+  if (need(true) < 0) return;
+  MqCfg m = mqCfg;
+  String h = server.arg("host"), u = server.arg("user"), pw = server.arg("pass"), t = server.arg("topic");
+  h.trim(); u.trim(); t.trim(); if (!t.length()) t = "433-gateway/brandlarm";
+  int port = argInt("port", 1883);
+  bool okH = h.length() && h.length() < sizeof(m.host) && port >= 1 && port <= 65535;
+  for (size_t i = 0; i < h.length(); i++) if (!isalnum((uint8_t)h[i]) && h[i] != '.' && h[i] != '-') okH = false;
+  if (!okH) { sendErr("Ange brokerns IP-adress, till exempel 192.168.1.20, utan mqtt:// och port."); return; }
+  if (h == "localhost" || h.startsWith("127.")) { sendErr("Den adressen betyder gatewayen själv. Ange Homeys IP-adress i nätverket."); return; }
+  if (u.length() >= sizeof(m.user) || pw.length() >= sizeof(m.pass)) { sendErr("Användarnamnet eller lösenordet är för långt."); return; }
+  bool okT = t.length() < sizeof(m.topic) && t[0] != '$';
+  for (size_t i = 0; i < t.length(); i++) if ((uint8_t)t[i] < ' ' || t[i] == '+' || t[i] == '#') okT = false;
+  if (!okT) { sendErr("Ämnet får inte innehålla + eller #, börja med $ eller vara för långt."); return; }
+  if (!u.length()) {
+    if (pw.length()) { sendErr("Ange användarnamnet som hör till lösenordet."); return; }
+    m.pass[0] = 0;
+  } else if (pw.length()) strlcpy(m.pass, pw.c_str(), sizeof(m.pass));
+  // ett sparat lösenord får inte följa med till en annan broker eller användare
+  else if (m.pass[0] && (u != m.user || h != m.host || port != m.port)) { sendErr("Ange lösenordet igen."); return; }
+  strlcpy(m.host, h.c_str(), sizeof(m.host)); strlcpy(m.user, u.c_str(), sizeof(m.user)); strlcpy(m.topic, t.c_str(), sizeof(m.topic));
+  m.port = port; m.on = argInt("on", 1) ? 1 : 0;
+  mqCfg = m; saveMq();
+  if (!m.on) mqClear();
+  for (int i = 0; i < MAX_SMK; i++) mqNext[i] = millis();                     // prova väntande larm direkt med de nya uppgifterna
+  sendOk();
+}
+static void hMqDel() {
+  if (need(true) < 0) return;
+  memset(&mqCfg, 0, sizeof(mqCfg)); mqMsg[0] = 0; mqTest = false;
+  saveMq(); mqClear(); sendOk();
+}
+static void hMqTest() {
+  if (need(true) < 0) return;
+  if (!mqCfg.host[0]) { sendErr("Ställ in MQTT först."); return; }
+  if (WiFi.status() != WL_CONNECTED) { sendErr("Gatewayen är inte ansluten till WiFi."); return; }
+  mqTest = true; sendOk();
 }
 static void hRuleSave() {
   if (need(true) < 0) return;
@@ -2820,6 +2993,10 @@ static void webInit() {
     server.on("/api/mail/save", HTTP_POST, hMailSave);
     server.on("/api/mail/del", HTTP_POST, hMailDel);
     server.on("/api/mail/test", HTTP_POST, hMailTest);
+    server.on("/api/mqtt", HTTP_GET, hMqGet);
+    server.on("/api/mqtt/save", HTTP_POST, hMqSave);
+    server.on("/api/mqtt/del", HTTP_POST, hMqDel);
+    server.on("/api/mqtt/test", HTTP_POST, hMqTest);
     server.on("/api/settings", HTTP_POST, hSettings);
     server.on("/api/user/save", HTTP_POST, hUserSave);
     server.on("/api/user/del", HTTP_POST, hUserDel);

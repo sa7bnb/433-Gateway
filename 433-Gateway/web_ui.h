@@ -238,7 +238,7 @@ function alarms(){
 const f=S.smk.filter(x=>x.al),box=$('#alarm');
 document.title=f.length?'LARM: '+f.map(x=>x.name).join(', '):S.role?'433 Repeater':'433 Gateway';
 const h=f.map(x=>{const d=x.at?new Date(x.at*1000):null,day=d&&d.toDateString()==new Date().toDateString()?'i dag':d?d.toLocaleDateString('sv-SE'):'';
-return `<div class="fire"><div><b>Brandvarnare larmar: ${esc(x.name)}</b><small>${d?`Larmade ${day} kl. ${d.toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'})}.`:'Klockslaget är okänt.'} ${x.age<0?'':x.age<30?'Hörs nu.':'Hördes senast för '+ago(x.age)+' sedan.'}${['',' Mejl skickas.',' Mejl skickat.',' Mejlet gick inte iväg, nytt försök görs.',' Mejlet kunde inte skickas.'][x.ml]||''}</small><small>Larm och tryck på testknappen ser likadana ut här.</small></div><button class="btn" data-ack="${x.id}">Kvittera</button></div>`}).join('');
+return `<div class="fire"><div><b>Brandvarnare larmar: ${esc(x.name)}</b><small>${d?`Larmade ${day} kl. ${d.toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'})}.`:'Klockslaget är okänt.'} ${x.age<0?'':x.age<30?'Hörs nu.':'Hördes senast för '+ago(x.age)+' sedan.'}${['',' Mejl skickas.',' Mejl skickat.',' Mejlet gick inte iväg, nytt försök görs.',' Mejlet kunde inte skickas.'][x.ml]||''}${['',' Skickas med MQTT.',' Skickat med MQTT.',' MQTT-meddelandet kom inte fram, nytt försök görs.',' MQTT-meddelandet kunde inte skickas.'][x.mq]||''}</small><small>Larm och tryck på testknappen ser likadana ut här.</small></div><button class="btn" data-ack="${x.id}">Kvittera</button></div>`}).join('');
 if(h!=alHtml){alHtml=h;box.innerHTML=h}
 box.hidden=!f.length;
 }
@@ -362,6 +362,11 @@ ${S.users.filter(u=>!u.admin).length?`<div class="list">${S.users.filter(u=>!u.a
 <p class="hint">När en brandvarnare larmar skickas ett mejl direkt, med ämnet ”Brandlarm - ” och brandvarnarens namn.</p>
 <div class="bar" style="margin-left:0"><button class="btn" data-a="mailset">${S.mailTo?'Ändra mejlkonto':'Ställ in mejl'}</button>${S.mailTo?'<button class="btn q" data-a="mailtest">Skicka testmejl</button>':''}</div>
 <p id="mst" aria-live="polite" style="margin:12px 0 0" hidden></p></div>
+<h2>MQTT brandvarnare</h2>
+<div class="box"><p style="margin-top:0">${S.mq?`På. Skickas till ${esc(S.mqHost)}, ämnet ${esc(S.mqTopic)}.`:S.mqHost?'Avstängt.':'Inte inställt.'}</p>
+<p class="hint">När en brandvarnare larmar skickas ett MQTT-meddelande direkt, med brandvarnarens namn som text. Det kan till exempel starta ett flöde i Homey.</p>
+<div class="bar" style="margin-left:0"><button class="btn" data-a="mqset">${S.mqHost?'Ändra MQTT':'Ställ in MQTT'}</button>${S.mqHost?'<button class="btn q" data-a="mqtest">Skicka testmeddelande</button>':''}</div>
+<p id="mqs" aria-live="polite" style="margin:12px 0 0" hidden></p></div>
 <h2>Byt ditt lösenord</h2>${pw}
 ${wifiBox()}
 <h2>Plats och tid</h2>
@@ -807,6 +812,38 @@ if(!r.busy)return t(r.msg+(r.ok?' Titta i inkorgen, och i skräpposten om det in
 t('Mejlservern svarar inte. Försök igen om en stund.');
 }finally{b.disabled=false}
 }
+// MQTT vid brandlarm. Det sparade lösenordet skickas aldrig hit.
+async function mqDlg(){
+const m=await api('/api/mqtt'),n=!m.host;
+openDlg('MQTT brandvarnare',`
+<label class="chk"><input type="checkbox" id="fqon" ${n||m.on?'checked':''}> Skicka MQTT när en brandvarnare larmar</label>
+<div class="two"><div><label for="fqh">Brokerns IP-adress</label><input id="fqh" type="text" maxlength="63" required value="${esc(m.host)}" autocomplete="off" autocapitalize="off" placeholder="192.168.1.20"></div><div><label for="fqr">Port</label><input id="fqr" type="number" min="1" max="65535" required value="${m.port||1883}"></div></div>
+<label for="fqu">Användarnamn</label><input id="fqu" type="text" maxlength="63" value="${esc(m.user)}" autocomplete="off" autocapitalize="off" placeholder="Tomt om brokern inte kräver det">
+<label for="fqp">Lösenord</label><input id="fqp" type="password" maxlength="63" autocomplete="new-password" placeholder="${m.has?'Sparat. Lämna tomt för att behålla':''}">
+<label for="fqt">Ämne (topic)</label><input id="fqt" type="text" maxlength="60" required value="${esc(m.topic||'433-gateway/brandlarm')}" autocapitalize="off">
+<details ${n?'open':''}><summary>Så gör du i Homey</summary>
+<ol><li>Öppna inställningarna för appen MQTT Client i Homey och skriv av adress, port, användarnamn och lösenord hit. Står det localhost eller 127.0.0.1 där anger du Homeys egen IP-adress.</li>
+<li>Skapa ett flöde. Under När väljer du MQTT Client och kortet som startar när ett meddelande tas emot. Skriv samma ämne där som här.</li>
+<li>Under Då väljer du vad som ska hända. Taggen med meddelandet innehåller brandvarnarens namn.</li></ol></details>
+<p class="hint">Uppgifterna sparas okrypterat i gatewayen och skickas okrypterat i hemnätet. Använd inte ett lösenord som du har någon annanstans.</p>`,
+()=>api('/api/mqtt/save',{on:$('#fqon',df).checked?1:0,host:val('fqh'),port:val('fqr'),user:val('fqu'),pass:val('fqp'),topic:val('fqt')}),
+n?null:()=>api('/api/mqtt/del',{x:1}),()=>toast('Sparat. Skicka ett testmeddelande för att prova.'),'Ta bort MQTT-inställningarna från gatewayen?');
+}
+async function mqTest(b){
+const t=m=>{const e=$('#mqs');if(e){e.hidden=false;e.textContent=m}};
+if(!confirm('Testmeddelandet skickas på samma ämne som ett larm, så flöden i Homey som lyssnar på ämnet startar. Fortsätta?'))return;
+b.disabled=true;
+try{
+let r=await api('/api/mqtt/test',{x:1});if(!r.ok)return t(r.err);
+t('Skickar testmeddelande.');
+for(let i=0;i<30;i++){
+await new Promise(r=>setTimeout(r,700));
+r=await api('/api/mqtt');
+if(!r.busy)return t(r.msg+(r.ok?' Kontrollera att flödet i Homey startade.':''));
+}
+t('Inget svar. Försök igen om en stund.');
+}finally{b.disabled=false}
+}
 // Huvudenheten: skapa en kod till repeatern och visa vad som ska göras i den andra enheten.
 async function rptNew(){
 if(S.rpt.on&&!confirm('Skapa en ny kod? Repeatern kopplas ifrån tills den nya koden är inskriven i den.'))return;
@@ -953,6 +990,8 @@ if(!r.ok){er.hidden=false;er.textContent=r.err;$('#toast').hidden=true}return}
 if(a=='rptdel'){if(confirm('Ta bort repeatern? Den slutar att fungera tills den får en ny kod.')){const r=await api('/api/rpt/del',{x:1});toast(r.ok?'Repeatern är borttagen.':r.err);load(true)}return}
 if(a=='mailset')return mailDlg();
 if(a=='mailtest')return mailTest(e.target);
+if(a=='mqset')return mqDlg();
+if(a=='mqtest')return mqTest(e.target);
 if(a=='radiotest')return radioDlg();
 if(a=='newuser')return userDlg();
 if(a=='useredit')return userDlg(S.users.find(u=>u.id==id));
